@@ -4,8 +4,10 @@ mod support;
 
 use std::path::{Path, PathBuf};
 
-use ovvc_core::{GuildId, Identity, Storage, SyncCursor};
-use ovvc_server_core::{ImportError, ensure_event_guild, import_bundle};
+use ovvc_core::{GuildId, Identity, SignedEvent, Storage, SyncCursor};
+use ovvc_server_core::{
+    ImportError, ensure_event_guild, import_bundle, seal_bundle,
+};
 use support::{create_guild, guild_root, identity};
 
 fn copy_dir(from: &Path, to: &Path) {
@@ -37,11 +39,42 @@ fn make_bundle(
         founder.author_id()
     );
     std::fs::write(bundle.join("manifest.toml"), manifest).unwrap();
+    // Seal the head exactly as the owner's `guild seal` would.
+    seal_bundle(&bundle, founder).unwrap();
     if parity {
         let content = log_content(source, id);
         write_parity(&bundle, id, &content);
     }
     bundle
+}
+
+fn all_events(root: &Path, guild: GuildId) -> Vec<SignedEvent> {
+    let store = ovvc_store::Store::open(root).unwrap();
+    let mut cursor = SyncCursor::start();
+    let mut out = Vec::new();
+    loop {
+        let page = store.events_after(guild, cursor, 500, 8 * 1024 * 1024).unwrap();
+        if page.events.is_empty() {
+            break;
+        }
+        cursor = SyncCursor::after(page.events.last().unwrap()).unwrap();
+        let more = page.more;
+        out.extend(page.events);
+        if !more {
+            break;
+        }
+    }
+    out
+}
+
+fn prefix_store(root: &Path, events: &[SignedEvent]) -> PathBuf {
+    let dir = root.join("store");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut store = ovvc_store::Store::open(&dir).unwrap();
+    for event in events {
+        store.import_event(event.clone()).unwrap();
+    }
+    dir
 }
 
 /// The parity content the server binds to: every event id in log order.
@@ -286,12 +319,21 @@ fn founder_mismatch_is_refused() {
         Some(&server),
     );
     let bundle = make_bundle(dir.path(), &source, id, &owner, false);
-    let manifest = format!(
-        "format = 1\nguild = \"{}\"\nfounder = \"{}\"\n",
-        id.to_hex(),
-        identity(9).author_id()
-    );
-    std::fs::write(bundle.join("manifest.toml"), manifest).unwrap();
+    // Keep the v2 head and signature, replace only the claimed founder.
+    let path = bundle.join("manifest.toml");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let tampered = text
+        .lines()
+        .map(|line| {
+            if line.starts_with("founder = ") {
+                format!("founder = \"{}\"", identity(9).author_id())
+            } else {
+                line.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(&path, tampered).unwrap();
 
     let dest = dir.path().join("server");
     let error = import_bundle(&bundle, &dest, server.author_id()).err().unwrap();
@@ -350,4 +392,123 @@ fn a_symlinked_store_root_is_refused() {
         "the symlink target was written"
     );
     no_partial_guild(&dest, id);
+}
+
+#[test]
+fn an_unsigned_bundle_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = identity(1);
+    let server = identity(2);
+    let id = GuildId([18; 32]);
+    let source = create_guild(
+        dir.path().join("peer").as_path(),
+        id,
+        &owner,
+        Some(&server),
+    );
+    let bundle = make_bundle(dir.path(), &source, id, &owner, false);
+    std::fs::write(
+        bundle.join("manifest.toml"),
+        format!(
+            "format = 1\nguild = \"{}\"\nfounder = \"{}\"\n",
+            id.to_hex(),
+            owner.author_id()
+        ),
+    )
+    .unwrap();
+
+    let dest = dir.path().join("server");
+    let error = import_bundle(&bundle, &dest, server.author_id()).err().unwrap();
+    assert!(matches!(error, ImportError::UnsignedBundle), "got {error}");
+    no_partial_guild(&dest, id);
+}
+
+#[test]
+fn a_tampered_head_signature_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = identity(1);
+    let server = identity(2);
+    let id = GuildId([19; 32]);
+    let source = create_guild(
+        dir.path().join("peer").as_path(),
+        id,
+        &owner,
+        Some(&server),
+    );
+    let bundle = make_bundle(dir.path(), &source, id, &owner, false);
+
+    let path = bundle.join("manifest.toml");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let mut value: toml::Value = toml::from_str(&text).unwrap();
+    let signature = value
+        .get("signature")
+        .and_then(|value| value.as_str())
+        .expect("sealed signature")
+        .to_string();
+    let mut bytes = hex::decode(signature).unwrap();
+    bytes[0] ^= 0xff;
+    value.as_table_mut().unwrap().insert(
+        "signature".to_string(),
+        toml::Value::String(hex::encode(bytes)),
+    );
+    std::fs::write(&path, toml::to_string(&value).unwrap()).unwrap();
+
+    let dest = dir.path().join("server");
+    let error = import_bundle(&bundle, &dest, server.author_id()).err().unwrap();
+    assert!(matches!(error, ImportError::HeadSignature), "got {error}");
+    no_partial_guild(&dest, id);
+}
+
+#[test]
+fn a_truncated_bundle_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = identity(1);
+    let server = identity(2);
+    let id = GuildId([20; 32]);
+    let source = create_guild(
+        dir.path().join("peer").as_path(),
+        id,
+        &owner,
+        Some(&server),
+    );
+    let bundle = make_bundle(dir.path(), &source, id, &owner, false);
+
+    let events = all_events(&source, id);
+    let prefix = prefix_store(&dir.path().join("prefix"), &events[..events.len() - 1]);
+    std::fs::remove_dir_all(bundle.join("store")).unwrap();
+    copy_dir(&prefix, &bundle.join("store"));
+
+    let dest = dir.path().join("server");
+    let error = import_bundle(&bundle, &dest, server.author_id()).err().unwrap();
+    assert!(
+        matches!(error, ImportError::HeadMismatch { .. }),
+        "got {error}"
+    );
+    no_partial_guild(&dest, id);
+}
+
+#[test]
+fn a_rollback_below_the_recorded_head_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = identity(1);
+    let server = identity(2);
+    let id = GuildId([21; 32]);
+    let source = create_guild(
+        dir.path().join("peer").as_path(),
+        id,
+        &owner,
+        Some(&server),
+    );
+    let bundle = make_bundle(dir.path(), &source, id, &owner, false);
+    let dest = dir.path().join("server");
+    import_bundle(&bundle, &dest, server.author_id()).unwrap();
+    std::fs::remove_dir_all(guild_root(&dest, id)).unwrap();
+
+    let events = all_events(&source, id);
+    let prefix = prefix_store(&dir.path().join("older"), &events[..events.len() - 1]);
+    let old_bundle = make_bundle(&dir.path().join("older-bundle"), &prefix, id, &owner, false);
+    let error = import_bundle(&old_bundle, &dest, server.author_id())
+        .err()
+        .unwrap();
+    assert!(matches!(error, ImportError::Rollback), "got {error}");
 }

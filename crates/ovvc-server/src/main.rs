@@ -4,7 +4,7 @@ use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use directories::ProjectDirs;
 use ovvc_core::Identity;
-use ovvc_server_core::{Host, ImportReport, ServerConfig, import_bundle, run_relay};
+use ovvc_server_core::{Host, ImportReport, ServerConfig, import_bundle, run_relay, seal_bundle};
 use tokio::sync::watch;
 
 #[derive(Debug, Parser)]
@@ -70,6 +70,14 @@ enum GuildCommand {
     Create {
         #[arg(long)]
         bundle: PathBuf,
+    },
+    /// Sign a bundle's head with the founder's key.
+    Seal {
+        #[arg(long)]
+        bundle: PathBuf,
+        /// Path to the founder's identity seed.
+        #[arg(long)]
+        founder_key: PathBuf,
     },
     /// Import or migrate a guild from a bundle.
     Import {
@@ -230,6 +238,15 @@ fn guild_command(global: &Global, command: GuildCommand) -> Result<()> {
             let identity = load_identity(global)?;
             let report = import_bundle(&bundle, &resolve_data_dir(global)?, identity.author_id())?;
             print_report(&report);
+            Ok(())
+        }
+        GuildCommand::Seal {
+            bundle,
+            founder_key,
+        } => {
+            let founder = Identity::load(&founder_key)?;
+            seal_bundle(&bundle, &founder)?;
+            println!("sealed {}", bundle.display());
             Ok(())
         }
         GuildCommand::Import {

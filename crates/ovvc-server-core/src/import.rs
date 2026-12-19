@@ -1,10 +1,10 @@
 use std::path::{Path, PathBuf};
 
-use ovvc_core::{AuthorId, GuildId, SignedEvent, Storage, SyncCursor};
+use ovvc_core::{AuthorId, EventId, GuildId, Identity, SignedEvent, Storage, SyncCursor};
 use ovvc_erasure::{Shard, ShardManifest, reconstruct};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-use crate::bundle::read_manifest;
+use crate::bundle::{head_bytes, read_manifest};
 use crate::error::ImportError;
 
 pub struct ImportReport {
@@ -43,6 +43,7 @@ fn import_bundle_impl(
     server_author: AuthorId,
 ) -> Result<ImportReport, ImportError> {
     let manifest = read_manifest(bundle)?;
+    let signed = manifest.signed_head()?;
     let guild = parse_guild(&manifest.guild)?;
     let founder = parse_author(&manifest.founder)?;
 
@@ -58,6 +59,16 @@ fn import_bundle_impl(
             manifest: manifest.founder.clone(),
             actual: stored.founder.to_hex(),
         });
+    }
+
+    // The founder signs the head, so a truncated log cannot carry a valid
+    // signature for the head it actually has. Check the signature before the
+    // replay, and the replay's head against it afterwards.
+    if !founder.verify(
+        &head_bytes(guild, signed.event_count, signed.lamport, signed.event),
+        &signed.signature,
+    ) {
+        return Err(ImportError::HeadSignature);
     }
 
     let guilds_dir = data_dir.join("guilds");
@@ -78,6 +89,9 @@ fn import_bundle_impl(
     let mut cursor = SyncCursor::start();
     let mut events = 0usize;
     let mut log = Vec::new();
+    let mut replay_count = 0u64;
+    let mut head_lamport = 0u64;
+    let mut head_event = None;
     loop {
         let page = source.events_after(guild, cursor, 500, 8 * 1024 * 1024)?;
         if page.events.is_empty() {
@@ -89,11 +103,36 @@ fn import_bundle_impl(
             if dest.import_event(event.clone())? {
                 events += 1;
             }
+            replay_count += 1;
+            head_lamport = event.body.lamport;
+            head_event = Some(event.id()?);
         }
         cursor = SyncCursor::after(page.events.last().expect("non-empty page"))?;
         if !page.more {
             break;
         }
+    }
+
+    if replay_count != signed.event_count
+        || head_lamport != signed.lamport
+        || head_event != Some(signed.event)
+    {
+        return Err(ImportError::HeadMismatch {
+            detail: format!(
+                "bundle has {replay_count} event(s) ending at lamport {head_lamport} ({head_event:?}), signed head has {} at {} ({})",
+                signed.event_count, signed.lamport, signed.event
+            ),
+        });
+    }
+
+    // A server that already accepted this guild's head must not accept an
+    // older signed head, even if the guild directory was removed.
+    let head_path = data_dir.join("heads").join(format!("{}.toml", guild.to_hex()));
+    if let Some(previous) = read_head(&head_path)?
+        && (signed.event_count < previous.event_count
+            || signed.lamport < previous.head_lamport)
+    {
+        return Err(ImportError::Rollback);
     }
 
     if !dest.roster_established(guild)? || dest.roster_adoption(guild)?.is_none() {
@@ -118,11 +157,111 @@ fn import_bundle_impl(
         source,
     })?;
     guard.disarm();
+    write_head(
+        &head_path,
+        &HeadRecord {
+            event_count: signed.event_count,
+            head_lamport: signed.lamport,
+            head_event: signed.event.to_hex(),
+        },
+    )?;
 
     Ok(ImportReport {
         guild,
         events,
         parity_checked,
+    })
+}
+
+/// Sign a bundle's manifest with its founder's identity.
+///
+/// The owner runs this on their own machine. The server never holds the
+/// founder's key; this is a local preparation step.
+pub fn seal_bundle(bundle: &Path, founder: &Identity) -> Result<(), ImportError> {
+    let manifest = read_manifest(bundle)?;
+    let guild = parse_guild(&manifest.guild)?;
+    let source_root = bundle.join("store");
+    reject_links(&source_root, "bundle store")?;
+    let source = ovvc_store::Store::open(&source_root)?;
+    let stored = source.get_guild(guild)?.ok_or_else(|| ImportError::GuildMismatch {
+        manifest: manifest.guild.clone(),
+        actual: "not present in bundle".to_string(),
+    })?;
+    if stored.founder != founder.author_id() {
+        return Err(ImportError::FounderMismatch {
+            manifest: founder.author_id().to_hex(),
+            actual: stored.founder.to_hex(),
+        });
+    }
+    let (count, lamport, event) = replay_head(&source, guild)?;
+    crate::bundle::seal(bundle, founder, guild, count, lamport, event)
+}
+
+/// The event count, lamport and id of the last event in a guild log.
+fn replay_head(
+    source: &ovvc_store::Store,
+    guild: GuildId,
+) -> Result<(u64, u64, EventId), ImportError> {
+    let mut cursor = SyncCursor::start();
+    let mut count = 0u64;
+    let mut last = None;
+    loop {
+        let page = source.events_after(guild, cursor, 500, 8 * 1024 * 1024)?;
+        if page.events.is_empty() {
+            break;
+        }
+        for event in &page.events {
+            count += 1;
+            last = Some((event.body.lamport, event.id()?));
+        }
+        cursor = SyncCursor::after(page.events.last().expect("non-empty page"))?;
+        if !page.more {
+            break;
+        }
+    }
+    let (lamport, event) = last.ok_or_else(|| ImportError::HeadMismatch {
+        detail: "bundle store has no events".to_string(),
+    })?;
+    Ok((count, lamport, event))
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct HeadRecord {
+    event_count: u64,
+    head_lamport: u64,
+    head_event: String,
+}
+
+fn read_head(path: &Path) -> Result<Option<HeadRecord>, ImportError> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => toml::from_str(&text)
+            .map(Some)
+            .map_err(|error| ImportError::Manifest(format!("{}: {error}", path.display()))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(ImportError::Io {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+fn write_head(path: &Path, record: &HeadRecord) -> Result<(), ImportError> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|source| ImportError::Io {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+    }
+    let text = toml::to_string(record)
+        .map_err(|error| ImportError::Manifest(format!("{}: {error}", path.display())))?;
+    let temp = path.with_extension("tmp");
+    std::fs::write(&temp, text).map_err(|source| ImportError::Io {
+        path: temp.clone(),
+        source,
+    })?;
+    std::fs::rename(&temp, path).map_err(|source| ImportError::Io {
+        path: path.to_path_buf(),
+        source,
     })
 }
 

@@ -44,6 +44,14 @@ pub enum ImportError {
     Parity { batch: u64, detail: String },
     #[error("unsafe bundle at {path}: {reason}")]
     UnsafeBundle { path: PathBuf, reason: String },
+    #[error("bundle is unsigned; run `ovvc-server guild seal --bundle <dir> --founder-key <path>`")]
+    UnsignedBundle,
+    #[error("bundle head signature is not the founder's")]
+    HeadSignature,
+    #[error("bundle head mismatch: {detail}")]
+    HeadMismatch { detail: String },
+    #[error("bundle head is older than the accepted head for this guild")]
+    Rollback,
     #[error("store: {0}")]
     Store(#[from] ovvc_core::CoreError),
 }

@@ -31,3 +31,4 @@ ovvc-core.workspace = true
 ovvc-erasure.workspace = true
 ovvc-store.workspace = true
 tempfile.workspace = true
+toml.workspace = true

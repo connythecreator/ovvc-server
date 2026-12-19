@@ -37,6 +37,13 @@ jobs:
           path: ovvc-utils
           persist-credentials: false
 
+      - name: Check out ovvc for the version pins
+        uses: actions/checkout@v4
+        with:
+          repository: connythecreator/open-voice-video-chat
+          path: ovvc
+          persist-credentials: false
+
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -59,6 +66,12 @@ jobs:
 
       - name: Test
         run: cargo test --workspace --locked
+
+      - name: Version pins
+        run: |
+          ../ovvc/scripts/check-version-pins.sh \
+            --doc ../ovvc/docs/VERSIONS.md \
+            --root ovvc-server=. --only ovvc-server
 
   windows:
     name: Windows MSVC

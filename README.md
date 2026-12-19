@@ -21,6 +21,21 @@ cargo run -p ovvc-server -- \
 The server prints its relay peer id and the address to share with clients. Stop
 it with Ctrl-C.
 
+## Bundle import
+
+A guild is founded by its human owner and exported as a bundle. The owner seals
+the bundle with their founder key, which the server never stores:
+
+```sh
+ovvc-server guild seal --bundle <dir> --founder-key <owner-key>
+ovvc-server guild create --bundle <dir>
+```
+
+`guild create` verifies the founder's signature over the head, replays the
+events, requires the roster and the server's own membership, and refuses a
+truncated or rolled-back head. The accepted head is recorded under
+`<data-dir>/heads/` so a later import cannot move backwards.
+
 ## Layout
 
 - `crates/ovvc-server`: the binary. CLI, signals and wiring.

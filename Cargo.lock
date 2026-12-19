@@ -3076,6 +3076,7 @@ dependencies = [
  "ovvc-store",
  "tempfile",
  "tokio",
+ "toml",
 ]
 
 [[package]]
