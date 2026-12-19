@@ -36,6 +36,18 @@ events, requires the roster and the server's own membership, and refuses a
 truncated or rolled-back head. The accepted head is recorded under
 `<data-dir>/heads/` so a later import cannot move backwards.
 
+A fresh data directory has no recorded head, so it cannot tell an old but
+validly signed bundle from the current one. Pin the head you trust from
+another member when that matters:
+
+```sh
+ovvc-server guild import --guild <id> --bundle <dir> --expect-head <event-id>
+```
+
+Imports also refuse a bundle over 4 GiB, a manifest over 1 MiB, a parity shard
+over 16 MiB, a non-regular file anywhere in the bundle, and a replay past one
+million events or ten minutes.
+
 ## Layout
 
 - `crates/ovvc-server`: the binary. CLI, signals and wiring.
