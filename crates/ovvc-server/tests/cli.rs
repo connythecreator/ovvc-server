@@ -82,10 +82,7 @@ fn guild_import_from_a_peer_is_not_implemented() {
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("live fetch"), "stderr: {stderr}");
-    assert!(
-        stderr.contains("not implemented yet"),
-        "stderr: {stderr}"
-    );
+    assert!(stderr.contains("not implemented yet"), "stderr: {stderr}");
 }
 
 #[test]

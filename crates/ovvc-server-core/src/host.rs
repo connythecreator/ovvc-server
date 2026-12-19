@@ -124,7 +124,10 @@ impl Host {
                     source,
                 })?
             {
-                return Err(HostError::RosterMissing { dir: path, guild: id });
+                return Err(HostError::RosterMissing {
+                    dir: path,
+                    guild: id,
+                });
             }
             guilds.insert(
                 id,
@@ -249,9 +252,9 @@ impl Host {
     fn event_sender(&mut self) -> mpsc::UnboundedSender<NodeEvent> {
         if self.events.is_none() {
             let (tx, mut rx) = mpsc::unbounded_channel();
-            self.event_task = Some(tokio::spawn(async move {
-                while rx.recv().await.is_some() {}
-            }));
+            self.event_task = Some(tokio::spawn(
+                async move { while rx.recv().await.is_some() {} },
+            ));
             self.events = Some(tx);
         }
         self.events
@@ -265,12 +268,10 @@ fn parse_listen(addresses: &[String]) -> Result<Vec<Multiaddr>, HostError> {
     addresses
         .iter()
         .map(|address| {
-            address
-                .parse()
-                .map_err(|source| HostError::Listen {
-                    address: address.clone(),
-                    source,
-                })
+            address.parse().map_err(|source| HostError::Listen {
+                address: address.clone(),
+                source,
+            })
         })
         .collect()
 }

@@ -29,9 +29,7 @@ pub fn create_guild(
         .create_guild_with_id(id, "test", "owner", owner)
         .unwrap();
     if let Some(server) = server {
-        store
-            .append_member_joined(id, "server", server)
-            .unwrap();
+        store.append_member_joined(id, "server", server).unwrap();
     }
     store.adopt_roster(id, owner).unwrap();
     root
