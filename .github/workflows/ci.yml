@@ -1,0 +1,92 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  linux:
+    name: Linux, check, clippy and tests
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: ovvc-server
+    steps:
+      - name: Check out ovvc-server
+        uses: actions/checkout@v4
+        with:
+          path: ovvc-server
+          persist-credentials: false
+
+      - name: Check out ovvc-utils
+        uses: actions/checkout@v4
+        with:
+          repository: connythecreator/ovvc-utils
+          path: ovvc-utils
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ovvc-server
+
+      - name: Format debt
+        continue-on-error: true
+        run: cargo fmt --all -- --check
+
+      - name: Check
+        run: cargo check --workspace --all-targets --locked
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace --locked
+
+  windows:
+    name: Windows MSVC
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: ovvc-server
+    steps:
+      - name: Check out ovvc-server
+        uses: actions/checkout@v4
+        with:
+          path: ovvc-server
+          persist-credentials: false
+
+      - name: Check out ovvc-utils
+        uses: actions/checkout@v4
+        with:
+          repository: connythecreator/ovvc-utils
+          path: ovvc-utils
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ovvc-server
+
+      - name: Check
+        run: cargo check --workspace --all-targets --locked
