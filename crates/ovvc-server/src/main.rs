@@ -3,8 +3,11 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use directories::ProjectDirs;
-use ovvc_core::Identity;
-use ovvc_server_core::{Host, ImportReport, ServerConfig, import_bundle, run_relay, seal_bundle};
+use ovvc_core::{EventId, GuildId, Identity};
+use ovvc_server_core::{
+    Host, ImportReport, ServerConfig, create_private_dir, import_bundle, import_bundle_with,
+    run_relay, seal_bundle,
+};
 use tokio::sync::watch;
 
 #[derive(Debug, Parser)]
@@ -87,6 +90,10 @@ enum GuildCommand {
         bundle: PathBuf,
         #[arg(long)]
         from: Option<String>,
+        /// The head you trust from another member. A fresh server otherwise
+        /// cannot tell an old signed bundle from the current one.
+        #[arg(long)]
+        expect_head: Option<String>,
     },
     /// List the guild directories the host would start.
     List,
@@ -126,7 +133,7 @@ async fn serve(global: &Global, args: ServeArgs) -> Result<()> {
         .data_dir
         .clone()
         .unwrap_or_else(|| config.data_dir.clone());
-    std::fs::create_dir_all(&data_dir)?;
+    create_private_dir(&data_dir)?;
 
     let identity_path = global
         .identity
@@ -255,24 +262,37 @@ fn guild_command(global: &Global, command: GuildCommand) -> Result<()> {
             guild,
             bundle,
             from,
+            expect_head,
         } => {
             if let Some(peer) = from {
                 bail!(
                     "live fetch from {peer} for guild {guild} is not implemented yet; use --bundle"
                 );
             }
+            let expected = parse_guild_id(&guild)?;
+            let expected_head = expect_head.as_deref().map(parse_event_id).transpose()?;
             let identity = load_identity(global)?;
-            let report = import_bundle(&bundle, &resolve_data_dir(global)?, identity.author_id())?;
-            if !report.guild.to_hex().eq_ignore_ascii_case(&guild) {
-                bail!(
-                    "bundle guild {} does not match --guild {guild}",
-                    report.guild
-                );
-            }
+            let report = import_bundle_with(
+                &bundle,
+                &resolve_data_dir(global)?,
+                identity.author_id(),
+                Some(expected),
+                expected_head,
+            )?;
             print_report(&report);
             Ok(())
         }
     }
+}
+
+fn parse_guild_id(value: &str) -> Result<GuildId> {
+    let bytes = hex::decode(value).context("invalid guild id")?;
+    GuildId::from_slice(&bytes).context("invalid guild id")
+}
+
+fn parse_event_id(value: &str) -> Result<EventId> {
+    let bytes = hex::decode(value).context("invalid event id")?;
+    EventId::from_slice(&bytes).context("invalid event id")
 }
 
 fn print_scope_note() {

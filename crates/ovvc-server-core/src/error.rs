@@ -52,6 +52,12 @@ pub enum ImportError {
     HeadMismatch { detail: String },
     #[error("bundle head is older than the accepted head for this guild")]
     Rollback,
+    #[error("bundle guild {found} does not match --guild {expected}")]
+    GuildFlag { expected: GuildId, found: GuildId },
+    #[error("bundle exceeds a limit: {detail}")]
+    TooLarge { detail: String },
+    #[error("bundle path {path} is not a regular file: {reason}")]
+    NotRegular { path: PathBuf, reason: String },
     #[error("store: {0}")]
     Store(#[from] ovvc_core::CoreError),
 }

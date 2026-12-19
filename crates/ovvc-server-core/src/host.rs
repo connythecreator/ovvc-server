@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use ovvc_core::{GuildId, Identity, Storage};
@@ -82,10 +82,27 @@ pub enum HostError {
     },
 }
 
+/// Create a directory for server-private data.
+///
+/// A data directory holds guild logs, the roster and the server's identity
+/// seed, so a directory this process creates is made 0700 on Unix. An existing
+/// directory is left alone: the operator may have chosen its mode, and
+/// chmodding a shared parent such as `/tmp` would be worse than the exposure.
+pub fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    let created = !dir.exists();
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    if created {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
 impl Host {
     pub fn open(data_dir: PathBuf, identity: Identity) -> Result<Self, HostError> {
         let guilds_dir = data_dir.join("guilds");
-        std::fs::create_dir_all(&guilds_dir).map_err(|source| HostError::Io {
+        create_private_dir(&guilds_dir).map_err(|source| HostError::Io {
             dir: guilds_dir.clone(),
             source,
         })?;
@@ -322,4 +339,38 @@ fn parse_listen(addresses: &[String]) -> Result<Vec<Multiaddr>, HostError> {
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod dir_mode_tests {
+    use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    fn a_new_guilds_directory_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        Host::open(data.clone(), Identity::from_seed([1; 32])).unwrap();
+        let mode = std::fs::metadata(data.join("guilds"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_existing_directory_keeps_its_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let guilds = dir.path().join("guilds");
+        std::fs::create_dir(&guilds).unwrap();
+        std::fs::set_permissions(&guilds, std::fs::Permissions::from_mode(0o755)).unwrap();
+        create_private_dir(&guilds).unwrap();
+        let mode = std::fs::metadata(&guilds).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o755);
+    }
 }

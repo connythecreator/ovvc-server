@@ -13,6 +13,18 @@ pub const BUNDLE_FORMAT: u32 = 2;
 
 const HEAD_DOMAIN: &[u8] = b"ovvc/bundle-head/v2\0";
 
+/// The largest manifest this server accepts.
+pub const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
+
+/// The largest bundle store, summed over every file.
+pub const MAX_BUNDLE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// The largest parity shard file.
+pub const MAX_SHARD_BYTES: u64 = 16 * 1024 * 1024;
+
+/// The largest number of events one import will replay.
+pub const MAX_IMPORT_EVENTS: u64 = 1_000_000;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BundleManifest {
     pub format: u32,
@@ -87,12 +99,75 @@ impl BundleManifest {
 
 pub fn read_manifest(bundle: &Path) -> Result<BundleManifest, ImportError> {
     let path = bundle.join("manifest.toml");
-    let text = std::fs::read_to_string(&path).map_err(|source| ImportError::Io {
-        path: path.clone(),
-        source,
-    })?;
+    let text = read_regular(&path, MAX_MANIFEST_BYTES)?;
     toml::from_str(&text)
         .map_err(|error| ImportError::Manifest(format!("{}: {error}", path.display())))
+}
+
+/// Read a regular file with an upper bound.
+///
+/// A bundle is untrusted. A symlink can redirect the read, a FIFO can block it
+/// forever, and a sparse file can force an allocation as large as its declared
+/// length, so all three are refused before the bytes are read.
+pub fn read_regular(path: &Path, max_bytes: u64) -> Result<String, ImportError> {
+    let meta = std::fs::symlink_metadata(path).map_err(|source| ImportError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(ImportError::NotRegular {
+            path: path.to_path_buf(),
+            reason: "not a regular file".to_string(),
+        });
+    }
+    if meta.len() > max_bytes {
+        return Err(ImportError::TooLarge {
+            detail: format!(
+                "{} is {} bytes, over the {} byte limit",
+                path.display(),
+                meta.len(),
+                max_bytes
+            ),
+        });
+    }
+    std::fs::read_to_string(path).map_err(|source| ImportError::Io {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+/// Sum every regular file under `root` and refuse a bundle over `max_bytes`.
+pub fn check_bundle_size(root: &Path, max_bytes: u64) -> Result<(), ImportError> {
+    fn walk(dir: &Path, total: &mut u64, max: u64) -> Result<(), ImportError> {
+        let entries = std::fs::read_dir(dir).map_err(|source| ImportError::Io {
+            path: dir.to_path_buf(),
+            source,
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|source| ImportError::Io {
+                path: dir.to_path_buf(),
+                source,
+            })?;
+            let meta = entry.metadata().map_err(|source| ImportError::Io {
+                path: entry.path(),
+                source,
+            })?;
+            if meta.is_dir() {
+                walk(&entry.path(), total, max)?;
+            } else if meta.is_file() {
+                *total = total.saturating_add(meta.len());
+                if *total > max {
+                    return Err(ImportError::TooLarge {
+                        detail: format!("{} exceeds the {} byte bundle limit", dir.display(), max),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    let mut total = 0;
+    walk(root, &mut total, max_bytes)
 }
 
 pub fn write_manifest(bundle: &Path, manifest: &BundleManifest) -> Result<(), ImportError> {

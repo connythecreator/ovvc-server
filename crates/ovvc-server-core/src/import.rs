@@ -1,12 +1,20 @@
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ovvc_core::{AuthorId, EventId, GuildId, Identity, SignedEvent, Storage, SyncCursor};
 use ovvc_erasure::{Shard, ShardManifest, reconstruct};
 use serde::{Deserialize, Serialize};
 
-use crate::bundle::{head_bytes, read_manifest};
+use crate::bundle::{
+    MAX_BUNDLE_BYTES, MAX_IMPORT_EVENTS, MAX_MANIFEST_BYTES, MAX_SHARD_BYTES, check_bundle_size,
+    head_bytes, read_manifest, read_regular,
+};
 use crate::error::ImportError;
 
+/// How long one import may spend replaying the source store.
+const REPLAY_DEADLINE: Duration = Duration::from_secs(600);
+
+#[derive(Debug)]
 pub struct ImportReport {
     pub guild: GuildId,
     pub events: usize,
@@ -34,21 +42,65 @@ pub fn import_bundle(
     data_dir: &Path,
     server_author: AuthorId,
 ) -> Result<ImportReport, ImportError> {
-    import_bundle_impl(bundle, data_dir, server_author)
+    import_bundle_with(bundle, data_dir, server_author, None, None)
+}
+
+/// Import a bundle with the expectations the operator supplied.
+///
+/// `expected_guild` is checked before the source is opened, so a mistyped
+/// `--guild` cannot create a directory for the wrong guild. `expected_head`
+/// lets an operator on a fresh data directory pin the head they trust from
+/// another member: an older but validly signed bundle is then refused.
+pub fn import_bundle_with(
+    bundle: &Path,
+    data_dir: &Path,
+    server_author: AuthorId,
+    expected_guild: Option<GuildId>,
+    expected_head: Option<EventId>,
+) -> Result<ImportReport, ImportError> {
+    import_bundle_impl(
+        bundle,
+        data_dir,
+        server_author,
+        expected_guild,
+        expected_head,
+    )
 }
 
 fn import_bundle_impl(
     bundle: &Path,
     data_dir: &Path,
     server_author: AuthorId,
+    expected_guild: Option<GuildId>,
+    expected_head: Option<EventId>,
 ) -> Result<ImportReport, ImportError> {
     let manifest = read_manifest(bundle)?;
     let signed = manifest.signed_head()?;
     let guild = parse_guild(&manifest.guild)?;
     let founder = parse_author(&manifest.founder)?;
 
+    if let Some(expected) = expected_guild
+        && guild != expected
+    {
+        return Err(ImportError::GuildFlag {
+            expected,
+            found: guild,
+        });
+    }
+    if let Some(expected) = expected_head
+        && signed.event != expected
+    {
+        return Err(ImportError::HeadMismatch {
+            detail: format!(
+                "bundle head {} does not match the expected head {expected}",
+                signed.event
+            ),
+        });
+    }
+
     let source_root = bundle.join("store");
     reject_links(&source_root, "bundle store")?;
+    check_bundle_size(&source_root, MAX_BUNDLE_BYTES)?;
     let source = ovvc_store::Store::open(&source_root)?;
     let stored = source
         .get_guild(guild)?
@@ -73,18 +125,32 @@ fn import_bundle_impl(
         return Err(ImportError::HeadSignature);
     }
 
+    crate::host::create_private_dir(data_dir).map_err(|source| ImportError::Io {
+        path: data_dir.to_path_buf(),
+        source,
+    })?;
     let guilds_dir = data_dir.join("guilds");
-    std::fs::create_dir_all(&guilds_dir).map_err(|source| ImportError::Io {
+    crate::host::create_private_dir(&guilds_dir).map_err(|source| ImportError::Io {
         path: guilds_dir.clone(),
         source,
     })?;
+    reap_stale_temps(&guilds_dir);
     let final_dir = guilds_dir.join(guild.to_hex());
     if final_dir.exists() {
         return Err(ImportError::DestinationExists { path: final_dir });
     }
 
-    let temp = guilds_dir.join(format!(".tmp-{}-{}", guild.to_hex(), std::process::id()));
-    let _ = std::fs::remove_dir_all(&temp);
+    // A unique name per attempt, so two concurrent imports never share a
+    // staging directory, and a leftover from a killed process is reaped above.
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0);
+    let temp = guilds_dir.join(format!(
+        ".tmp-{}-{}-{nonce}",
+        guild.to_hex(),
+        std::process::id()
+    ));
     let mut guard = TempDirGuard::new(temp.clone());
     let mut dest = ovvc_store::Store::open(&temp)?;
 
@@ -94,12 +160,20 @@ fn import_bundle_impl(
     let mut replay_count = 0u64;
     let mut head_lamport = 0u64;
     let mut head_event = None;
+    let deadline = Instant::now() + REPLAY_DEADLINE;
     loop {
         let page = source.events_after(guild, cursor, 500, 8 * 1024 * 1024)?;
         if page.events.is_empty() {
             break;
         }
         for event in &page.events {
+            if replay_count >= MAX_IMPORT_EVENTS || Instant::now() > deadline {
+                return Err(ImportError::TooLarge {
+                    detail: format!(
+                        "replay exceeded {MAX_IMPORT_EVENTS} events or {REPLAY_DEADLINE:?}"
+                    ),
+                });
+            }
             ensure_event_guild(event, guild)?;
             log.extend_from_slice(event.id()?.as_bytes());
             if dest.import_event(event.clone())? {
@@ -185,6 +259,7 @@ pub fn seal_bundle(bundle: &Path, founder: &Identity) -> Result<(), ImportError>
     let guild = parse_guild(&manifest.guild)?;
     let source_root = bundle.join("store");
     reject_links(&source_root, "bundle store")?;
+    check_bundle_size(&source_root, MAX_BUNDLE_BYTES)?;
     let source = ovvc_store::Store::open(&source_root)?;
     let stored = source
         .get_guild(guild)?
@@ -333,6 +408,78 @@ fn reject_links(path: &Path, label: &str) -> Result<(), ImportError> {
     Ok(())
 }
 
+/// Read one parity shard, refusing a non-regular file or one over the cap.
+///
+/// A missing shard is not an error here: reconstruction can proceed with any
+/// `k` of the shards, and the parity check reports a shortage itself.
+fn read_shard(path: &Path) -> Result<Option<Vec<u8>>, ImportError> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => {
+            return Err(ImportError::Io {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+    };
+    if !meta.file_type().is_file() {
+        return Err(ImportError::UnsafeBundle {
+            path: path.to_path_buf(),
+            reason: "parity shard is not a regular file".to_string(),
+        });
+    }
+    if meta.len() > MAX_SHARD_BYTES {
+        return Err(ImportError::TooLarge {
+            detail: format!(
+                "{} is {} bytes, over the {} byte shard limit",
+                path.display(),
+                meta.len(),
+                MAX_SHARD_BYTES
+            ),
+        });
+    }
+    let bytes = std::fs::read(path).map_err(|source| ImportError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    Ok(Some(bytes))
+}
+
+/// Remove staging directories left behind by a killed import.
+///
+/// The staging name is unique per attempt, so anything old enough to be
+/// abandoned is safe to delete; a live import is younger than the cutoff.
+fn reap_stale_temps(guilds_dir: &Path) {
+    const STALE_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
+    let Ok(entries) = std::fs::read_dir(guilds_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let is_staging = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with(".tmp-"));
+        if !is_staging {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_dir() {
+            continue;
+        }
+        let stale = meta
+            .modified()
+            .ok()
+            .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+            .is_some_and(|age| age > STALE_AFTER);
+        if stale {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 fn parse_guild(value: &str) -> Result<GuildId, ImportError> {
     let bytes = hex::decode(value)
         .map_err(|error| ImportError::Manifest(format!("invalid guild id {value}: {error}")))?;
@@ -383,10 +530,11 @@ fn verify_parity_batch(
     log_digest: &str,
 ) -> Result<(), ImportError> {
     let manifest_path = dir.join("manifest.toml");
-    let text = std::fs::read_to_string(&manifest_path).map_err(|error| ImportError::Parity {
-        batch: 0,
-        detail: format!("{}: {error}", manifest_path.display()),
-    })?;
+    let text =
+        read_regular(&manifest_path, MAX_MANIFEST_BYTES).map_err(|error| ImportError::Parity {
+            batch: 0,
+            detail: error.to_string(),
+        })?;
     let manifest: ParityManifest = toml::from_str(&text).map_err(|error| ImportError::Parity {
         batch: 0,
         detail: format!("{}: {error}", manifest_path.display()),
@@ -446,7 +594,7 @@ fn verify_parity_batch(
     let mut shards: Vec<Option<Shard>> = vec![None; manifest.n as usize];
     for (index, slot) in shards.iter_mut().enumerate() {
         let path = dir.join(format!("shard-{index}.bin"));
-        if let Ok(bytes) = std::fs::read(&path) {
+        if let Some(bytes) = read_shard(&path)? {
             *slot = Some(Shard {
                 index: index as u8,
                 bytes,

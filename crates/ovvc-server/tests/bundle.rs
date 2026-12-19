@@ -4,8 +4,11 @@ mod support;
 
 use std::path::{Path, PathBuf};
 
-use ovvc_core::{GuildId, Identity, SignedEvent, Storage, SyncCursor};
-use ovvc_server_core::{ImportError, ensure_event_guild, import_bundle, seal_bundle};
+use ovvc_core::{EventId, GuildId, Identity, SignedEvent, Storage, SyncCursor};
+use ovvc_server_core::bundle::{MAX_BUNDLE_BYTES, MAX_MANIFEST_BYTES, MAX_SHARD_BYTES};
+use ovvc_server_core::{
+    ImportError, ensure_event_guild, import_bundle, import_bundle_with, seal_bundle,
+};
 use support::{create_guild, guild_root, identity};
 
 fn copy_dir(from: &Path, to: &Path) {
@@ -147,6 +150,186 @@ fn no_partial_guild(dest: &Path, id: GuildId) {
             );
         }
     }
+}
+
+/// Replace a file with a sparse one of the given length, cheaply.
+fn sparse(path: &Path, len: u64) {
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)
+        .unwrap();
+    file.set_len(len).unwrap();
+}
+
+#[test]
+fn a_wrong_guild_flag_is_refused_before_staging() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = identity(1);
+    let server = identity(2);
+    let id = GuildId([7; 32]);
+    let source = create_guild(dir.path().join("peer").as_path(), id, &owner, Some(&server));
+    let bundle = make_bundle(dir.path(), &source, id, &owner, false);
+    let dest = dir.path().join("server");
+
+    let error = import_bundle_with(
+        &bundle,
+        &dest,
+        server.author_id(),
+        Some(GuildId([9; 32])),
+        None,
+    )
+    .unwrap_err();
+    assert!(matches!(error, ImportError::GuildFlag { .. }), "{error}");
+    no_partial_guild(&dest, id);
+    assert!(
+        !dest.join("guilds").exists(),
+        "the flag is checked before the guilds directory is created"
+    );
+}
+
+#[test]
+fn an_expected_head_that_does_not_match_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = identity(1);
+    let server = identity(2);
+    let id = GuildId([7; 32]);
+    let source = create_guild(dir.path().join("peer").as_path(), id, &owner, Some(&server));
+    let bundle = make_bundle(dir.path(), &source, id, &owner, false);
+    let dest = dir.path().join("server");
+
+    let error = import_bundle_with(
+        &bundle,
+        &dest,
+        server.author_id(),
+        None,
+        Some(EventId([0; 32])),
+    )
+    .unwrap_err();
+    assert!(matches!(error, ImportError::HeadMismatch { .. }), "{error}");
+    no_partial_guild(&dest, id);
+}
+
+#[test]
+fn an_oversized_manifest_is_refused_before_reading() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = identity(1);
+    let server = identity(2);
+    let id = GuildId([7; 32]);
+    let source = create_guild(dir.path().join("peer").as_path(), id, &owner, Some(&server));
+    let bundle = make_bundle(dir.path(), &source, id, &owner, false);
+    let dest = dir.path().join("server");
+    sparse(&bundle.join("manifest.toml"), MAX_MANIFEST_BYTES + 1);
+
+    let error = import_bundle(&bundle, &dest, server.author_id()).unwrap_err();
+    assert!(matches!(error, ImportError::TooLarge { .. }), "{error}");
+    no_partial_guild(&dest, id);
+}
+
+#[test]
+#[cfg(unix)]
+fn a_symlinked_manifest_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = identity(1);
+    let server = identity(2);
+    let id = GuildId([7; 32]);
+    let source = create_guild(dir.path().join("peer").as_path(), id, &owner, Some(&server));
+    let bundle = make_bundle(dir.path(), &source, id, &owner, false);
+    let dest = dir.path().join("server");
+
+    let manifest = bundle.join("manifest.toml");
+    let real = bundle.join("manifest.real");
+    std::fs::rename(&manifest, &real).unwrap();
+    std::os::unix::fs::symlink(&real, &manifest).unwrap();
+
+    let error = import_bundle(&bundle, &dest, server.author_id()).unwrap_err();
+    assert!(matches!(error, ImportError::NotRegular { .. }), "{error}");
+    no_partial_guild(&dest, id);
+}
+
+#[test]
+#[cfg(unix)]
+fn a_fifo_manifest_is_refused_without_blocking() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = identity(1);
+    let server = identity(2);
+    let id = GuildId([7; 32]);
+    let source = create_guild(dir.path().join("peer").as_path(), id, &owner, Some(&server));
+    let bundle = make_bundle(dir.path(), &source, id, &owner, false);
+    let dest = dir.path().join("server");
+
+    let manifest = bundle.join("manifest.toml");
+    std::fs::remove_file(&manifest).unwrap();
+    let status = std::process::Command::new("mkfifo")
+        .arg(&manifest)
+        .status()
+        .expect("mkfifo");
+    assert!(status.success(), "mkfifo failed");
+
+    // The type check happens on metadata, so a blocking read is never reached.
+    let error = import_bundle(&bundle, &dest, server.author_id()).unwrap_err();
+    assert!(matches!(error, ImportError::NotRegular { .. }), "{error}");
+    no_partial_guild(&dest, id);
+}
+
+#[test]
+fn an_oversized_bundle_is_refused_before_opening_the_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = identity(1);
+    let server = identity(2);
+    let id = GuildId([7; 32]);
+    let source = create_guild(dir.path().join("peer").as_path(), id, &owner, Some(&server));
+    let bundle = make_bundle(dir.path(), &source, id, &owner, false);
+    let dest = dir.path().join("server");
+    sparse(
+        &bundle.join("store").join("padding.bin"),
+        MAX_BUNDLE_BYTES + 1,
+    );
+
+    let error = import_bundle(&bundle, &dest, server.author_id()).unwrap_err();
+    assert!(matches!(error, ImportError::TooLarge { .. }), "{error}");
+    no_partial_guild(&dest, id);
+}
+
+#[test]
+fn an_oversized_parity_shard_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = identity(1);
+    let server = identity(2);
+    let id = GuildId([7; 32]);
+    let source = create_guild(dir.path().join("peer").as_path(), id, &owner, Some(&server));
+    let bundle = make_bundle(dir.path(), &source, id, &owner, true);
+    let dest = dir.path().join("server");
+    sparse(
+        &bundle.join("parity").join("0").join("shard-0.bin"),
+        MAX_SHARD_BYTES + 1,
+    );
+
+    let error = import_bundle(&bundle, &dest, server.author_id()).unwrap_err();
+    assert!(matches!(error, ImportError::TooLarge { .. }), "{error}");
+    no_partial_guild(&dest, id);
+}
+
+#[test]
+#[cfg(unix)]
+fn a_symlinked_parity_shard_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = identity(1);
+    let server = identity(2);
+    let id = GuildId([7; 32]);
+    let source = create_guild(dir.path().join("peer").as_path(), id, &owner, Some(&server));
+    let bundle = make_bundle(dir.path(), &source, id, &owner, true);
+    let dest = dir.path().join("server");
+
+    let shard = bundle.join("parity").join("0").join("shard-0.bin");
+    let real = bundle.join("parity").join("0").join("shard-0.real");
+    std::fs::rename(&shard, &real).unwrap();
+    std::os::unix::fs::symlink(&real, &shard).unwrap();
+
+    let error = import_bundle(&bundle, &dest, server.author_id()).unwrap_err();
+    assert!(matches!(error, ImportError::UnsafeBundle { .. }), "{error}");
+    no_partial_guild(&dest, id);
 }
 
 #[test]

@@ -17,6 +17,41 @@ struct ServerBehaviour {
     ping: ping::Behaviour,
 }
 
+/// The relay's reservation and circuit pools.
+///
+/// libp2p's default allows four reservations per peer, so a single host with
+/// 32 transport keys can take the whole 128-slot pool and deny every other
+/// guild. One reservation is enough for one peer, and two leave room for a
+/// reconnect replacing the old reservation.
+#[derive(Debug, Clone, Copy)]
+pub struct RelayLimits {
+    pub max_reservations: usize,
+    pub max_reservations_per_peer: usize,
+    pub max_circuits: usize,
+    pub max_circuits_per_peer: usize,
+}
+
+impl Default for RelayLimits {
+    fn default() -> Self {
+        Self {
+            max_reservations: 128,
+            max_reservations_per_peer: 2,
+            max_circuits: 64,
+            max_circuits_per_peer: 4,
+        }
+    }
+}
+
+fn relay_config(limits: &RelayLimits) -> relay::Config {
+    relay::Config {
+        max_reservations: limits.max_reservations,
+        max_reservations_per_peer: limits.max_reservations_per_peer,
+        max_circuits: limits.max_circuits,
+        max_circuits_per_peer: limits.max_circuits_per_peer,
+        ..relay::Config::default()
+    }
+}
+
 /// Run the relay until `shutdown` flips to true.
 ///
 /// The relay and every guild node derive their transport identity from the
@@ -25,7 +60,16 @@ struct ServerBehaviour {
 pub async fn run_relay(
     identity_seed: [u8; 32],
     listen: Vec<String>,
+    shutdown: watch::Receiver<bool>,
+) -> Result<()> {
+    run_relay_with(identity_seed, listen, shutdown, RelayLimits::default()).await
+}
+
+pub async fn run_relay_with(
+    identity_seed: [u8; 32],
+    listen: Vec<String>,
     mut shutdown: watch::Receiver<bool>,
+    limits: RelayLimits,
 ) -> Result<()> {
     let (keypair, peer_id) = ovvc_net::transport_identity(identity_seed)?;
 
@@ -38,7 +82,7 @@ pub async fn run_relay(
         )?
         .with_behaviour(|key| {
             Ok(ServerBehaviour {
-                relay: relay::Behaviour::new(key.public().to_peer_id(), relay::Config::default()),
+                relay: relay::Behaviour::new(key.public().to_peer_id(), relay_config(&limits)),
                 identify: identify::Behaviour::new(identify::Config::new(
                     ovvc_net::IDENTIFY_PROTOCOL.to_string(),
                     key.public(),
@@ -110,5 +154,25 @@ fn handle_event(event: SwarmEvent<ServerBehaviourEvent>, peer_id: PeerId) {
             eprintln!("incoming connection error: {error:?}");
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod relay_limit_tests {
+    use super::*;
+
+    #[test]
+    fn the_pool_limits_are_tightened() {
+        let limits = RelayLimits::default();
+        let config = relay_config(&limits);
+        assert_eq!(config.max_reservations, 128);
+        assert_eq!(config.max_reservations_per_peer, 2);
+        assert_eq!(config.max_circuits, 64);
+        assert_eq!(config.max_circuits_per_peer, 4);
+        // One host can no longer take the whole pool with 32 keys.
+        assert!(
+            config.max_reservations / config.max_reservations_per_peer > 32,
+            "a single host must not be able to fill the reservation pool"
+        );
     }
 }

@@ -18,6 +18,7 @@ path = "src/main.rs"
 anyhow.workspace = true
 clap.workspace = true
 directories.workspace = true
+hex.workspace = true
 ovvc-core.workspace = true
 ovvc-net.workspace = true
 ovvc-server-core = { path = "../ovvc-server-core" }
