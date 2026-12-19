@@ -1,9 +1,10 @@
 use std::path::PathBuf;
 
-use anyhow::{Context, Result};
-use clap::Parser;
+use anyhow::{bail, Context, Result};
+use clap::{Args, Parser, Subcommand};
 use directories::ProjectDirs;
 use ovvc_core::Identity;
+use ovvc_server_core::{run_relay, ServerConfig};
 use tokio::sync::watch;
 
 #[derive(Debug, Parser)]
@@ -13,13 +14,80 @@ use tokio::sync::watch;
     about = "Optional relay server for ovvc"
 )]
 struct Cli {
-    /// Multiaddr to listen on. Repeatable.
-    #[arg(long, default_value = "/ip4/0.0.0.0/tcp/7000")]
-    listen: Vec<String>,
+    #[command(flatten)]
+    global: Global,
+
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Args)]
+struct Global {
+    /// Configuration file. Without one, defaults are used and `--data-dir`
+    /// names the store.
+    #[arg(long, global = true)]
+    config: Option<PathBuf>,
 
     /// Path to the server identity seed.
-    #[arg(long)]
+    #[arg(long, global = true)]
     identity: Option<PathBuf>,
+
+    /// Override the configured data directory.
+    #[arg(long, global = true)]
+    data_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Run the relay and, when available, the guild host.
+    Serve(ServeArgs),
+    /// Create, import or list hosted guilds.
+    Guild {
+        #[command(subcommand)]
+        command: GuildCommand,
+    },
+    /// Inspect the server identity.
+    Identity {
+        #[command(subcommand)]
+        command: IdentityCommand,
+    },
+}
+
+#[derive(Debug, Args)]
+struct ServeArgs {
+    /// Multiaddr to listen on for the relay. Overrides the configuration.
+    #[arg(long)]
+    listen: Vec<String>,
+
+    /// Start the relay and no guild nodes.
+    #[arg(long)]
+    relay_only: bool,
+}
+
+#[derive(Debug, Subcommand)]
+enum GuildCommand {
+    /// Adopt a guild from an owner-produced bundle.
+    Create {
+        #[arg(long)]
+        bundle: PathBuf,
+    },
+    /// Import or migrate a guild from a bundle.
+    Import {
+        #[arg(long)]
+        guild: String,
+        #[arg(long)]
+        bundle: PathBuf,
+        #[arg(long)]
+        from: Option<String>,
+    },
+    /// List the guild directories the host would start.
+    List,
+}
+
+#[derive(Debug, Subcommand)]
+enum IdentityCommand {
+    /// Print the author id and transport peer id.
+    Show,
 }
 
 #[tokio::main]
@@ -31,40 +99,137 @@ async fn main() {
 }
 
 async fn run() -> Result<()> {
-    let cli = Cli::parse();
-    let identity_path = match cli.identity {
-        Some(path) => path,
-        None => default_identity_path()?,
-    };
-    let (identity, created) = Identity::load_or_create(&identity_path)?;
+    let Cli { global, command } = Cli::parse();
+    match command {
+        Command::Serve(args) => serve(&global, args).await,
+        Command::Identity {
+            command: IdentityCommand::Show,
+        } => identity_show(&global),
+        Command::Guild { command } => guild_command(&global, command),
+    }
+}
 
+async fn serve(global: &Global, args: ServeArgs) -> Result<()> {
+    let config = match &global.config {
+        Some(path) => ServerConfig::load(path)?,
+        None => ServerConfig::default_for(resolve_data_dir(global)?),
+    };
+    let data_dir = global
+        .data_dir
+        .clone()
+        .unwrap_or_else(|| config.data_dir.clone());
+    std::fs::create_dir_all(&data_dir)?;
+
+    let identity_path = global
+        .identity
+        .clone()
+        .unwrap_or_else(|| data_dir.join("server-identity.key"));
+    let (identity, created) = Identity::load_or_create(&identity_path)?;
     if created {
         println!("created server identity: {}", identity_path.display());
     }
 
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let mut relay = tokio::spawn(ovvc_server_core::run_relay(
-        identity.seed(),
-        cli.listen,
-        shutdown_rx,
-    ));
+    let relay_listen = if args.listen.is_empty() {
+        config.relay_listen.clone()
+    } else {
+        args.listen.clone()
+    };
 
-    tokio::select! {
-        signal = tokio::signal::ctrl_c() => {
-            signal?;
-            let _ = shutdown_tx.send(true);
-            relay.await??;
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let mut relay = if args.relay_only || config.relay {
+        Some(tokio::spawn(run_relay(
+            identity.seed(),
+            relay_listen,
+            shutdown_rx,
+        )))
+    } else {
+        None
+    };
+
+    if args.relay_only {
+        println!("relay-only mode: guild nodes are not started");
+    } else if !config.guilds.is_empty() {
+        println!(
+            "{} declared guild(s); guild hosting arrives with the host task",
+            config.guilds.len()
+        );
+    }
+
+    match relay.as_mut() {
+        Some(task) => {
+            let finished_first = tokio::select! {
+                _ = wait_for_shutdown() => {
+                    let _ = shutdown_tx.send(true);
+                    false
+                }
+                result = &mut *task => {
+                    result??;
+                    true
+                }
+            };
+            if !finished_first {
+                task.await??;
+            }
         }
-        result = &mut relay => {
-            result??;
+        None => {
+            wait_for_shutdown().await;
+            println!("shutting down");
         }
     }
     Ok(())
 }
 
-fn default_identity_path() -> Result<PathBuf> {
+fn identity_show(global: &Global) -> Result<()> {
+    let path = identity_path(global)?;
+    let (identity, created) = Identity::load_or_create(&path)?;
+    if created {
+        println!("created server identity: {}", path.display());
+    }
+    let (_, peer) = ovvc_net::transport_identity(identity.seed())?;
+    println!("author: {}", identity.author_id());
+    println!("peer: {peer}");
+    Ok(())
+}
+
+fn guild_command(_global: &Global, _command: GuildCommand) -> Result<()> {
+    bail!("guild hosting is not implemented yet")
+}
+
+fn resolve_data_dir(global: &Global) -> Result<PathBuf> {
+    if let Some(dir) = &global.data_dir {
+        return Ok(dir.clone());
+    }
+    if let Some(path) = &global.config {
+        return Ok(ServerConfig::load(path)?.data_dir);
+    }
     let dirs = ProjectDirs::from("org", "ovvc", "ovvc")
-        .context("could not determine a data directory; pass --identity")?;
-    std::fs::create_dir_all(dirs.data_dir())?;
-    Ok(dirs.data_dir().join("server-identity.key"))
+        .context("could not determine a data directory; pass --data-dir")?;
+    Ok(dirs.data_dir().to_path_buf())
+}
+
+fn identity_path(global: &Global) -> Result<PathBuf> {
+    let path = match &global.identity {
+        Some(path) => path.clone(),
+        None => resolve_data_dir(global)?.join("server-identity.key"),
+    };
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    Ok(path)
+}
+
+async fn wait_for_shutdown() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut term = signal(SignalKind::terminate()).expect("install SIGTERM handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }

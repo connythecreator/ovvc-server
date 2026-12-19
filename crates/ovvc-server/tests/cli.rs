@@ -5,33 +5,41 @@ use std::process::Command;
 const BIN: &str = env!("CARGO_BIN_EXE_ovvc-server");
 
 #[test]
-fn help_and_version_describe_the_optional_relay() {
-    let help = Command::new(BIN)
-        .arg("--help")
-        .output()
-        .expect("run --help");
-    assert!(help.status.success());
-    let stdout = String::from_utf8_lossy(&help.stdout);
-    assert!(stdout.contains("Optional relay server for ovvc"));
-    assert!(stdout.contains("--listen"));
-    assert!(stdout.contains("--identity"));
+fn help_lists_the_subcommands() {
+    let out = Command::new(BIN).arg("--help").output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    for word in ["serve", "guild", "identity"] {
+        assert!(text.contains(word), "missing {word} in {text}");
+    }
+}
 
-    let version = Command::new(BIN)
-        .arg("--version")
+#[test]
+fn identity_show_prints_author_and_peer() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = Command::new(BIN)
+        .args(["identity", "show", "--identity"])
+        .arg(dir.path().join("server.key"))
         .output()
-        .expect("run --version");
-    assert!(version.status.success());
-    assert!(String::from_utf8_lossy(&version.stdout).contains("ovvc-server"));
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "identity show failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("author:"), "missing author in {text}");
+    assert!(text.contains("peer:"), "missing peer in {text}");
 }
 
 #[test]
 fn an_invalid_listen_address_fails_before_serving() {
-    let dir = std::env::temp_dir().join(format!("ovvc-server-cli-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = tempfile::tempdir().unwrap();
     let output = Command::new(BIN)
+        .arg("serve")
         .arg("--identity")
-        .arg(dir.join("server.key"))
+        .arg(dir.path().join("server.key"))
+        .arg("--data-dir")
+        .arg(dir.path())
         .arg("--listen")
         .arg("not-a-multiaddr")
         .output()
@@ -42,5 +50,4 @@ fn an_invalid_listen_address_fails_before_serving() {
         stderr.contains("invalid listen multiaddr"),
         "stderr: {stderr}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }

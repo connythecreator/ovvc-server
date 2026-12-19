@@ -26,6 +26,7 @@ impl Drop for KillOnDrop {
 fn starts_listening_and_stops_cleanly_on_sigint() {
     let dir = tempfile::tempdir().expect("temp dir");
     let mut child = Command::new(BIN)
+        .arg("serve")
         .arg("--listen")
         .arg("/ip4/127.0.0.1/tcp/0")
         .arg("--identity")
