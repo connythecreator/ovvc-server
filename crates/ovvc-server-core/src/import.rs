@@ -50,10 +50,12 @@ fn import_bundle_impl(
     let source_root = bundle.join("store");
     reject_links(&source_root, "bundle store")?;
     let source = ovvc_store::Store::open(&source_root)?;
-    let stored = source.get_guild(guild)?.ok_or_else(|| ImportError::GuildMismatch {
-        manifest: manifest.guild.clone(),
-        actual: "not present in bundle".to_string(),
-    })?;
+    let stored = source
+        .get_guild(guild)?
+        .ok_or_else(|| ImportError::GuildMismatch {
+            manifest: manifest.guild.clone(),
+            actual: "not present in bundle".to_string(),
+        })?;
     if stored.founder != founder {
         return Err(ImportError::FounderMismatch {
             manifest: manifest.founder.clone(),
@@ -127,10 +129,11 @@ fn import_bundle_impl(
 
     // A server that already accepted this guild's head must not accept an
     // older signed head, even if the guild directory was removed.
-    let head_path = data_dir.join("heads").join(format!("{}.toml", guild.to_hex()));
+    let head_path = data_dir
+        .join("heads")
+        .join(format!("{}.toml", guild.to_hex()));
     if let Some(previous) = read_head(&head_path)?
-        && (signed.event_count < previous.event_count
-            || signed.lamport < previous.head_lamport)
+        && (signed.event_count < previous.event_count || signed.lamport < previous.head_lamport)
     {
         return Err(ImportError::Rollback);
     }
@@ -183,10 +186,12 @@ pub fn seal_bundle(bundle: &Path, founder: &Identity) -> Result<(), ImportError>
     let source_root = bundle.join("store");
     reject_links(&source_root, "bundle store")?;
     let source = ovvc_store::Store::open(&source_root)?;
-    let stored = source.get_guild(guild)?.ok_or_else(|| ImportError::GuildMismatch {
-        manifest: manifest.guild.clone(),
-        actual: "not present in bundle".to_string(),
-    })?;
+    let stored = source
+        .get_guild(guild)?
+        .ok_or_else(|| ImportError::GuildMismatch {
+            manifest: manifest.guild.clone(),
+            actual: "not present in bundle".to_string(),
+        })?;
     if stored.founder != founder.author_id() {
         return Err(ImportError::FounderMismatch {
             manifest: founder.author_id().to_hex(),
@@ -328,7 +333,8 @@ fn reject_links(path: &Path, label: &str) -> Result<(), ImportError> {
     Ok(())
 }
 
-fn parse_guild(value: &str) -> Result<GuildId, ImportError> {    let bytes = hex::decode(value)
+fn parse_guild(value: &str) -> Result<GuildId, ImportError> {
+    let bytes = hex::decode(value)
         .map_err(|error| ImportError::Manifest(format!("invalid guild id {value}: {error}")))?;
     GuildId::from_slice(&bytes)
         .map_err(|error| ImportError::Manifest(format!("invalid guild id {value}: {error}")))
@@ -381,11 +387,10 @@ fn verify_parity_batch(
         batch: 0,
         detail: format!("{}: {error}", manifest_path.display()),
     })?;
-    let manifest: ParityManifest =
-        toml::from_str(&text).map_err(|error| ImportError::Parity {
-            batch: 0,
-            detail: format!("{}: {error}", manifest_path.display()),
-        })?;
+    let manifest: ParityManifest = toml::from_str(&text).map_err(|error| ImportError::Parity {
+        batch: 0,
+        detail: format!("{}: {error}", manifest_path.display()),
+    })?;
     let batch = manifest.batch;
 
     if manifest.content_blake3 != log_digest {

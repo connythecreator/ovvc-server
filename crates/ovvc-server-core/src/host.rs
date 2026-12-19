@@ -47,8 +47,19 @@ pub enum HostError {
     RosterMissing { dir: PathBuf, guild: GuildId },
     #[error("guild directory {dir} has no guild record for {guild}")]
     GuildMissing { dir: PathBuf, guild: GuildId },
+    #[error("server author {server} is not a member of guild {guild} in {dir}")]
+    ServerNotMember {
+        dir: PathBuf,
+        guild: GuildId,
+        server: ovvc_core::AuthorId,
+    },
     #[error("guild {0} is not known to this host")]
     UnknownGuild(GuildId),
+    #[error("guild {guild} did not bind any listener on {listen:?}")]
+    NoListener {
+        guild: GuildId,
+        listen: Vec<Multiaddr>,
+    },
     #[error("reading {dir}: {source}")]
     Io {
         dir: PathBuf,
@@ -124,7 +135,22 @@ impl Host {
                     source,
                 })?
             {
-                return Err(HostError::RosterMissing { dir: path, guild: id });
+                return Err(HostError::RosterMissing {
+                    dir: path,
+                    guild: id,
+                });
+            }
+            let server = identity.author_id();
+            let members = store.list_members(id).map_err(|source| HostError::Store {
+                dir: path.clone(),
+                source,
+            })?;
+            if !members.iter().any(|member| member.author == server) {
+                return Err(HostError::ServerNotMember {
+                    dir: path,
+                    guild: id,
+                    server,
+                });
             }
             guilds.insert(
                 id,
@@ -166,6 +192,18 @@ impl Host {
     }
 
     pub async fn start_all(&mut self, modes: &[GuildConfig]) -> Result<(), HostError> {
+        for declared in modes {
+            let Some(id) = parse_guild_id(&declared.id) else {
+                continue;
+            };
+            if !self.guilds.contains_key(&id) {
+                eprintln!(
+                    "warning: configured guild {} has no directory under the server data root; \
+                     ignoring it until the bundle is imported",
+                    declared.id
+                );
+            }
+        }
         let ids: Vec<GuildId> = self.guilds.keys().copied().collect();
         for id in ids {
             let declared = modes
@@ -218,6 +256,7 @@ impl Host {
         };
 
         let events = self.event_sender();
+        let bound = config.listen.clone();
         let handle = node::start(config, events)
             .await
             .map_err(|source| HostError::Node { guild: id, source })?;
@@ -229,6 +268,13 @@ impl Host {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        if handle.status().listening.is_empty() {
+            handle.shutdown();
+            return Err(HostError::NoListener {
+                guild: id,
+                listen: bound,
+            });
         }
 
         self.handles.insert(id, handle);
@@ -249,9 +295,9 @@ impl Host {
     fn event_sender(&mut self) -> mpsc::UnboundedSender<NodeEvent> {
         if self.events.is_none() {
             let (tx, mut rx) = mpsc::unbounded_channel();
-            self.event_task = Some(tokio::spawn(async move {
-                while rx.recv().await.is_some() {}
-            }));
+            self.event_task = Some(tokio::spawn(
+                async move { while rx.recv().await.is_some() {} },
+            ));
             self.events = Some(tx);
         }
         self.events
@@ -261,16 +307,19 @@ impl Host {
     }
 }
 
+fn parse_guild_id(value: &str) -> Option<GuildId> {
+    let bytes = hex::decode(value).ok()?;
+    GuildId::from_slice(&bytes).ok()
+}
+
 fn parse_listen(addresses: &[String]) -> Result<Vec<Multiaddr>, HostError> {
     addresses
         .iter()
         .map(|address| {
-            address
-                .parse()
-                .map_err(|source| HostError::Listen {
-                    address: address.clone(),
-                    source,
-                })
+            address.parse().map_err(|source| HostError::Listen {
+                address: address.clone(),
+                source,
+            })
         })
         .collect()
 }

@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use directories::ProjectDirs;
 use ovvc_core::Identity;
@@ -154,6 +154,7 @@ async fn serve(global: &Global, args: ServeArgs) -> Result<()> {
                 println!("listening: {address}/p2p/{peer_id}");
             }
         }
+        print_scope_note();
         Some(host)
     };
 
@@ -232,6 +233,7 @@ fn guild_command(global: &Global, command: GuildCommand) -> Result<()> {
                     status.connected
                 );
             }
+            print_scope_note();
             Ok(())
         }
         GuildCommand::Create { bundle } => {
@@ -271,6 +273,13 @@ fn guild_command(global: &Global, command: GuildCommand) -> Result<()> {
             Ok(())
         }
     }
+}
+
+fn print_scope_note() {
+    println!(
+        "note: the server hosts the guild log and validates signatures and the roster; \
+         member admission and role changes remain owner operations"
+    );
 }
 
 fn print_report(report: &ImportReport) {
@@ -328,7 +337,7 @@ fn identity_path(global: &Global) -> Result<PathBuf> {
 async fn wait_for_shutdown() {
     #[cfg(unix)]
     {
-        use tokio::signal::unix::{signal, SignalKind};
+        use tokio::signal::unix::{SignalKind, signal};
         let mut term = signal(SignalKind::terminate()).expect("install SIGTERM handler");
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {}

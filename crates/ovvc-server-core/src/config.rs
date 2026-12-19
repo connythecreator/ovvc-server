@@ -26,9 +26,6 @@ pub struct ServerConfig {
 pub struct GuildConfig {
     /// Guild id as 32-byte hex.
     pub id: String,
-    /// Optional display name for the CLI.
-    #[serde(default)]
-    pub name: Option<String>,
     /// Host a node for this guild, or only relay its traffic.
     #[serde(default)]
     pub mode: GuildMode,

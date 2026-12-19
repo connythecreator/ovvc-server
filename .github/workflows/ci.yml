@@ -54,8 +54,7 @@ jobs:
         with:
           workspaces: ovvc-server
 
-      - name: Format debt
-        continue-on-error: true
+      - name: Format
         run: cargo fmt --all -- --check
 
       - name: Check

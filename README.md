@@ -13,7 +13,7 @@ parity of the database.
 ## Quick start
 
 ```sh
-cargo run -p ovvc-server -- \
+cargo run -p ovvc-server -- serve \
   --listen /ip4/0.0.0.0/tcp/7000 \
   --identity ~/.local/share/ovvc/server-identity.key
 ```
@@ -51,6 +51,11 @@ OVVC/
   ovvc-server/
   ovvc-sdk/
 ```
+
+## History
+
+The history starts from the split of `open-voice-video-chat` at commit
+`14c69a8` (2026-12-19). The earlier history remains in that repository.
 
 ## Licence
 

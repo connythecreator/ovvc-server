@@ -5,9 +5,7 @@ mod support;
 use std::path::{Path, PathBuf};
 
 use ovvc_core::{GuildId, Identity, SignedEvent, Storage, SyncCursor};
-use ovvc_server_core::{
-    ImportError, ensure_event_guild, import_bundle, seal_bundle,
-};
+use ovvc_server_core::{ImportError, ensure_event_guild, import_bundle, seal_bundle};
 use support::{create_guild, guild_root, identity};
 
 fn copy_dir(from: &Path, to: &Path) {
@@ -53,7 +51,9 @@ fn all_events(root: &Path, guild: GuildId) -> Vec<SignedEvent> {
     let mut cursor = SyncCursor::start();
     let mut out = Vec::new();
     loop {
-        let page = store.events_after(guild, cursor, 500, 8 * 1024 * 1024).unwrap();
+        let page = store
+            .events_after(guild, cursor, 500, 8 * 1024 * 1024)
+            .unwrap();
         if page.events.is_empty() {
             break;
         }
@@ -83,7 +83,9 @@ fn log_content(source: &Path, guild: GuildId) -> Vec<u8> {
     let mut cursor = SyncCursor::start();
     let mut content = Vec::new();
     loop {
-        let page = store.events_after(guild, cursor, 500, 8 * 1024 * 1024).unwrap();
+        let page = store
+            .events_after(guild, cursor, 500, 8 * 1024 * 1024)
+            .unwrap();
         if page.events.is_empty() {
             break;
         }
@@ -153,12 +155,7 @@ fn a_valid_bundle_imports() {
     let owner = identity(1);
     let server = identity(2);
     let id = GuildId([7; 32]);
-    let source = create_guild(
-        dir.path().join("peer").as_path(),
-        id,
-        &owner,
-        Some(&server),
-    );
+    let source = create_guild(dir.path().join("peer").as_path(), id, &owner, Some(&server));
     let bundle = make_bundle(dir.path(), &source, id, &owner, false);
     let dest = dir.path().join("server");
 
@@ -175,12 +172,7 @@ fn a_valid_parity_batch_is_checked() {
     let owner = identity(1);
     let server = identity(2);
     let id = GuildId([13; 32]);
-    let source = create_guild(
-        dir.path().join("peer").as_path(),
-        id,
-        &owner,
-        Some(&server),
-    );
+    let source = create_guild(dir.path().join("peer").as_path(), id, &owner, Some(&server));
     let bundle = make_bundle(dir.path(), &source, id, &owner, true);
     let dest = dir.path().join("server");
 
@@ -199,8 +191,14 @@ fn a_bundle_without_the_server_is_refused() {
     let bundle = make_bundle(dir.path(), &source, id, &owner, false);
     let dest = dir.path().join("server");
 
-    let error = import_bundle(&bundle, &dest, server.author_id()).err().unwrap();
+    let error = import_bundle(&bundle, &dest, server.author_id())
+        .err()
+        .unwrap();
     assert!(matches!(error, ImportError::ServerNotMember { .. }));
+    assert!(
+        error.to_string().contains(&server.author_id().to_string()),
+        "the refusal must name the server author: {error}"
+    );
     no_partial_guild(&dest, id);
 }
 
@@ -210,12 +208,7 @@ fn bad_parity_is_refused_and_leaves_no_directory() {
     let owner = identity(1);
     let server = identity(2);
     let id = GuildId([9; 32]);
-    let source = create_guild(
-        dir.path().join("peer").as_path(),
-        id,
-        &owner,
-        Some(&server),
-    );
+    let source = create_guild(dir.path().join("peer").as_path(), id, &owner, Some(&server));
     let bundle = make_bundle(dir.path(), &source, id, &owner, true);
     let dest = dir.path().join("server");
 
@@ -228,28 +221,28 @@ fn bad_parity_is_refused_and_leaves_no_directory() {
         std::fs::write(&path, bytes).unwrap();
     }
 
-    let error = import_bundle(&bundle, &dest, server.author_id()).err().unwrap();
+    let error = import_bundle(&bundle, &dest, server.author_id())
+        .err()
+        .unwrap();
     assert!(matches!(error, ImportError::Parity { .. }), "got {error}");
     no_partial_guild(&dest, id);
 }
 
 #[test]
-fn parity_over_unrelated_bytes_is_refused_and_leaves_no_directory() {    let dir = tempfile::tempdir().unwrap();
+fn parity_over_unrelated_bytes_is_refused_and_leaves_no_directory() {
+    let dir = tempfile::tempdir().unwrap();
     let owner = identity(1);
     let server = identity(2);
     let id = GuildId([14; 32]);
-    let source = create_guild(
-        dir.path().join("peer").as_path(),
-        id,
-        &owner,
-        Some(&server),
-    );
+    let source = create_guild(dir.path().join("peer").as_path(), id, &owner, Some(&server));
     let bundle = make_bundle(dir.path(), &source, id, &owner, false);
     // Internally consistent parity over bytes that are not the event log.
     write_parity(&bundle, id, &vec![42u8; 256]);
     let dest = dir.path().join("server");
 
-    let error = import_bundle(&bundle, &dest, server.author_id()).err().unwrap();
+    let error = import_bundle(&bundle, &dest, server.author_id())
+        .err()
+        .unwrap();
     assert!(matches!(error, ImportError::Parity { .. }), "got {error}");
     no_partial_guild(&dest, id);
 }
@@ -294,14 +287,14 @@ fn a_bundle_without_a_roster_is_refused() {
     store
         .create_guild_with_id(id, "test", "owner", &owner)
         .unwrap();
-    store
-        .append_member_joined(id, "server", &server)
-        .unwrap();
+    store.append_member_joined(id, "server", &server).unwrap();
     drop(store);
 
     let bundle = make_bundle(dir.path(), &root, id, &owner, false);
     let dest = dir.path().join("server");
-    let error = import_bundle(&bundle, &dest, server.author_id()).err().unwrap();
+    let error = import_bundle(&bundle, &dest, server.author_id())
+        .err()
+        .unwrap();
     assert!(matches!(error, ImportError::RosterMissing));
     no_partial_guild(&dest, id);
 }
@@ -312,12 +305,7 @@ fn founder_mismatch_is_refused() {
     let owner = identity(1);
     let server = identity(2);
     let id = GuildId([11; 32]);
-    let source = create_guild(
-        dir.path().join("peer").as_path(),
-        id,
-        &owner,
-        Some(&server),
-    );
+    let source = create_guild(dir.path().join("peer").as_path(), id, &owner, Some(&server));
     let bundle = make_bundle(dir.path(), &source, id, &owner, false);
     // Keep the v2 head and signature, replace only the claimed founder.
     let path = bundle.join("manifest.toml");
@@ -336,7 +324,9 @@ fn founder_mismatch_is_refused() {
     std::fs::write(&path, tampered).unwrap();
 
     let dest = dir.path().join("server");
-    let error = import_bundle(&bundle, &dest, server.author_id()).err().unwrap();
+    let error = import_bundle(&bundle, &dest, server.author_id())
+        .err()
+        .unwrap();
     assert!(matches!(error, ImportError::FounderMismatch { .. }));
     no_partial_guild(&dest, id);
 }
@@ -347,17 +337,14 @@ fn an_existing_destination_is_refused() {
     let owner = identity(1);
     let server = identity(2);
     let id = GuildId([12; 32]);
-    let source = create_guild(
-        dir.path().join("peer").as_path(),
-        id,
-        &owner,
-        Some(&server),
-    );
+    let source = create_guild(dir.path().join("peer").as_path(), id, &owner, Some(&server));
     let bundle = make_bundle(dir.path(), &source, id, &owner, false);
     let dest = dir.path().join("server");
     std::fs::create_dir_all(guild_root(&dest, id)).unwrap();
 
-    let error = import_bundle(&bundle, &dest, server.author_id()).err().unwrap();
+    let error = import_bundle(&bundle, &dest, server.author_id())
+        .err()
+        .unwrap();
     assert!(matches!(error, ImportError::DestinationExists { .. }));
 }
 
@@ -368,12 +355,7 @@ fn a_symlinked_store_root_is_refused() {
     let owner = identity(1);
     let server = identity(2);
     let id = GuildId([17; 32]);
-    let source = create_guild(
-        dir.path().join("peer").as_path(),
-        id,
-        &owner,
-        Some(&server),
-    );
+    let source = create_guild(dir.path().join("peer").as_path(), id, &owner, Some(&server));
     let bundle = make_bundle(dir.path(), &source, id, &owner, false);
 
     let outside = dir.path().join("outside");
@@ -382,7 +364,9 @@ fn a_symlinked_store_root_is_refused() {
     std::os::unix::fs::symlink(&outside, bundle.join("store")).unwrap();
 
     let dest = dir.path().join("server");
-    let error = import_bundle(&bundle, &dest, server.author_id()).err().unwrap();
+    let error = import_bundle(&bundle, &dest, server.author_id())
+        .err()
+        .unwrap();
     assert!(
         matches!(error, ImportError::UnsafeBundle { .. }),
         "got {error}"
@@ -400,12 +384,7 @@ fn an_unsigned_bundle_is_refused() {
     let owner = identity(1);
     let server = identity(2);
     let id = GuildId([18; 32]);
-    let source = create_guild(
-        dir.path().join("peer").as_path(),
-        id,
-        &owner,
-        Some(&server),
-    );
+    let source = create_guild(dir.path().join("peer").as_path(), id, &owner, Some(&server));
     let bundle = make_bundle(dir.path(), &source, id, &owner, false);
     std::fs::write(
         bundle.join("manifest.toml"),
@@ -418,7 +397,9 @@ fn an_unsigned_bundle_is_refused() {
     .unwrap();
 
     let dest = dir.path().join("server");
-    let error = import_bundle(&bundle, &dest, server.author_id()).err().unwrap();
+    let error = import_bundle(&bundle, &dest, server.author_id())
+        .err()
+        .unwrap();
     assert!(matches!(error, ImportError::UnsignedBundle), "got {error}");
     no_partial_guild(&dest, id);
 }
@@ -429,12 +410,7 @@ fn a_tampered_head_signature_is_refused() {
     let owner = identity(1);
     let server = identity(2);
     let id = GuildId([19; 32]);
-    let source = create_guild(
-        dir.path().join("peer").as_path(),
-        id,
-        &owner,
-        Some(&server),
-    );
+    let source = create_guild(dir.path().join("peer").as_path(), id, &owner, Some(&server));
     let bundle = make_bundle(dir.path(), &source, id, &owner, false);
 
     let path = bundle.join("manifest.toml");
@@ -454,7 +430,9 @@ fn a_tampered_head_signature_is_refused() {
     std::fs::write(&path, toml::to_string(&value).unwrap()).unwrap();
 
     let dest = dir.path().join("server");
-    let error = import_bundle(&bundle, &dest, server.author_id()).err().unwrap();
+    let error = import_bundle(&bundle, &dest, server.author_id())
+        .err()
+        .unwrap();
     assert!(matches!(error, ImportError::HeadSignature), "got {error}");
     no_partial_guild(&dest, id);
 }
@@ -465,12 +443,7 @@ fn a_truncated_bundle_is_refused() {
     let owner = identity(1);
     let server = identity(2);
     let id = GuildId([20; 32]);
-    let source = create_guild(
-        dir.path().join("peer").as_path(),
-        id,
-        &owner,
-        Some(&server),
-    );
+    let source = create_guild(dir.path().join("peer").as_path(), id, &owner, Some(&server));
     let bundle = make_bundle(dir.path(), &source, id, &owner, false);
 
     let events = all_events(&source, id);
@@ -479,7 +452,9 @@ fn a_truncated_bundle_is_refused() {
     copy_dir(&prefix, &bundle.join("store"));
 
     let dest = dir.path().join("server");
-    let error = import_bundle(&bundle, &dest, server.author_id()).err().unwrap();
+    let error = import_bundle(&bundle, &dest, server.author_id())
+        .err()
+        .unwrap();
     assert!(
         matches!(error, ImportError::HeadMismatch { .. }),
         "got {error}"
@@ -493,12 +468,7 @@ fn a_rollback_below_the_recorded_head_is_refused() {
     let owner = identity(1);
     let server = identity(2);
     let id = GuildId([21; 32]);
-    let source = create_guild(
-        dir.path().join("peer").as_path(),
-        id,
-        &owner,
-        Some(&server),
-    );
+    let source = create_guild(dir.path().join("peer").as_path(), id, &owner, Some(&server));
     let bundle = make_bundle(dir.path(), &source, id, &owner, false);
     let dest = dir.path().join("server");
     import_bundle(&bundle, &dest, server.author_id()).unwrap();

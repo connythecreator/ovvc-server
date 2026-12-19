@@ -3,7 +3,7 @@
 mod support;
 
 use ovvc_core::{GuildId, Storage};
-use ovvc_server_core::{Host, HostError};
+use ovvc_server_core::{GuildConfig, GuildMode, Host, HostError};
 use support::{create_guild, guild_root, identity};
 
 #[tokio::test]
@@ -50,7 +50,19 @@ async fn two_guilds_bind_different_ports() {
     }
 
     let mut host = Host::open(dir.path().to_path_buf(), server).unwrap();
-    host.start_all(&[]).await.unwrap();
+    let modes = [
+        GuildConfig {
+            id: GuildId([7; 32]).to_hex(),
+            mode: GuildMode::Hosted,
+            listen: vec!["/ip4/0.0.0.0/tcp/0".to_string()],
+        },
+        GuildConfig {
+            id: GuildId([8; 32]).to_hex(),
+            mode: GuildMode::Hosted,
+            listen: vec!["/ip4/0.0.0.0/tcp/0".to_string()],
+        },
+    ];
+    host.start_all(&modes).await.unwrap();
     let mut ports: Vec<std::collections::HashSet<u16>> = Vec::new();
     for guild in host.guilds() {
         let guild_ports: std::collections::HashSet<u16> = guild
@@ -73,4 +85,43 @@ async fn two_guilds_bind_different_ports() {
         ports
     );
     host.shutdown().await;
+}
+
+#[allow(clippy::err_expect)]
+#[tokio::test]
+async fn open_refuses_a_guild_without_the_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = identity(1);
+    let server = identity(2);
+    let id = GuildId([13; 32]);
+    create_guild(dir.path(), id, &owner, None);
+
+    let error = Host::open(dir.path().to_path_buf(), server)
+        .err()
+        .expect("a guild without the server must be refused");
+    assert!(matches!(error, HostError::ServerNotMember { .. }));
+}
+
+#[allow(clippy::err_expect)]
+#[tokio::test]
+async fn a_bound_port_is_reported_as_no_listener() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = identity(1);
+    let server = identity(2);
+    let id = GuildId([14; 32]);
+    create_guild(dir.path(), id, &owner, Some(&server));
+
+    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = held.local_addr().unwrap().port();
+    let mut host = Host::open(dir.path().to_path_buf(), server).unwrap();
+    let listen = vec![format!("/ip4/127.0.0.1/tcp/{port}").parse().unwrap()];
+    let error = host
+        .start_guild(id, listen)
+        .await
+        .err()
+        .expect("a taken port must not report a healthy guild");
+    assert!(
+        matches!(error, HostError::NoListener { .. } | HostError::Node { .. }),
+        "a taken port must be reported as a failure, got: {error}"
+    );
 }

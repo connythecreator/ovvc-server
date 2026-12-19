@@ -39,12 +39,9 @@ fn identity_show_prints_author_and_peer() {
 fn guild_list_prints_a_roster_established_guild() {
     let dir = tempfile::tempdir().unwrap();
     let id = GuildId([7; 32]);
-    support::create_guild(
-        dir.path(),
-        id,
-        &support::identity(1),
-        Some(&support::identity(2)),
-    );
+    let server = support::identity(2);
+    support::create_guild(dir.path(), id, &support::identity(1), Some(&server));
+    std::fs::write(dir.path().join("server.key"), server.seed()).unwrap();
 
     let out = Command::new(BIN)
         .args(["guild", "list", "--data-dir"])
@@ -82,10 +79,7 @@ fn guild_import_from_a_peer_is_not_implemented() {
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("live fetch"), "stderr: {stderr}");
-    assert!(
-        stderr.contains("not implemented yet"),
-        "stderr: {stderr}"
-    );
+    assert!(stderr.contains("not implemented yet"), "stderr: {stderr}");
 }
 
 #[test]
