@@ -17,6 +17,7 @@ futures.workspace = true
 hex.workspace = true
 libp2p.workspace = true
 ovvc-core.workspace = true
+ovvc-erasure.workspace = true
 ovvc-net.workspace = true
 ovvc-store.workspace = true
 serde.workspace = true

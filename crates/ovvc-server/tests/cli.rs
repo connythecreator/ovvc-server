@@ -65,6 +65,30 @@ fn guild_list_prints_a_roster_established_guild() {
 }
 
 #[test]
+fn guild_import_from_a_peer_is_not_implemented() {
+    let dir = tempfile::tempdir().unwrap();
+    let guild = GuildId([7; 32]).to_hex();
+    let out = Command::new(BIN)
+        .args(["guild", "import", "--guild", &guild, "--bundle"])
+        .arg(dir.path().join("bundle"))
+        .arg("--from")
+        .arg("/ip4/127.0.0.1/tcp/7000")
+        .arg("--data-dir")
+        .arg(dir.path())
+        .arg("--identity")
+        .arg(dir.path().join("server.key"))
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("live fetch"), "stderr: {stderr}");
+    assert!(
+        stderr.contains("not implemented yet"),
+        "stderr: {stderr}"
+    );
+}
+
+#[test]
 fn an_invalid_listen_address_fails_before_serving() {
     let dir = tempfile::tempdir().unwrap();
     let output = Command::new(BIN)

@@ -4,7 +4,7 @@ use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use directories::ProjectDirs;
 use ovvc_core::Identity;
-use ovvc_server_core::{Host, run_relay, ServerConfig};
+use ovvc_server_core::{Host, ImportReport, ServerConfig, import_bundle, run_relay};
 use tokio::sync::watch;
 
 #[derive(Debug, Parser)]
@@ -203,11 +203,7 @@ fn flatten_join(result: Result<anyhow::Result<()>, tokio::task::JoinError>) -> R
 }
 
 fn identity_show(global: &Global) -> Result<()> {
-    let path = identity_path(global)?;
-    let (identity, created) = Identity::load_or_create(&path)?;
-    if created {
-        println!("created server identity: {}", path.display());
-    }
+    let identity = load_identity(global)?;
     let (_, peer) = ovvc_net::transport_identity(identity.seed())?;
     println!("author: {}", identity.author_id());
     println!("peer: {peer}");
@@ -217,8 +213,7 @@ fn identity_show(global: &Global) -> Result<()> {
 fn guild_command(global: &Global, command: GuildCommand) -> Result<()> {
     match command {
         GuildCommand::List => {
-            let path = identity_path(global)?;
-            let (identity, _) = Identity::load_or_create(&path)?;
+            let identity = load_identity(global)?;
             let host = Host::open(resolve_data_dir(global)?, identity)?;
             for status in host.guilds() {
                 println!(
@@ -231,10 +226,55 @@ fn guild_command(global: &Global, command: GuildCommand) -> Result<()> {
             }
             Ok(())
         }
-        GuildCommand::Create { .. } | GuildCommand::Import { .. } => {
-            bail!("guild hosting is not implemented yet")
+        GuildCommand::Create { bundle } => {
+            let identity = load_identity(global)?;
+            let report = import_bundle(&bundle, &resolve_data_dir(global)?, identity.author_id())?;
+            print_report(&report);
+            Ok(())
+        }
+        GuildCommand::Import {
+            guild,
+            bundle,
+            from,
+        } => {
+            if let Some(peer) = from {
+                bail!(
+                    "live fetch from {peer} for guild {guild} is not implemented yet; use --bundle"
+                );
+            }
+            let identity = load_identity(global)?;
+            let report = import_bundle(&bundle, &resolve_data_dir(global)?, identity.author_id())?;
+            if !report.guild.to_hex().eq_ignore_ascii_case(&guild) {
+                bail!(
+                    "bundle guild {} does not match --guild {guild}",
+                    report.guild
+                );
+            }
+            print_report(&report);
+            Ok(())
         }
     }
+}
+
+fn print_report(report: &ImportReport) {
+    let parity = if report.parity_checked {
+        "parity checked"
+    } else {
+        "not present"
+    };
+    println!(
+        "hosted {} ({} events, {parity})",
+        report.guild, report.events
+    );
+}
+
+fn load_identity(global: &Global) -> Result<Identity> {
+    let path = identity_path(global)?;
+    let (identity, created) = Identity::load_or_create(&path)?;
+    if created {
+        println!("created server identity: {}", path.display());
+    }
+    Ok(identity)
 }
 
 fn resolve_data_dir(global: &Global) -> Result<PathBuf> {

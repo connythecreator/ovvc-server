@@ -1,0 +1,279 @@
+use std::path::{Path, PathBuf};
+
+use ovvc_core::{AuthorId, GuildId, Storage, SyncCursor};
+use ovvc_erasure::{Shard, ShardManifest, reconstruct};
+use serde::Deserialize;
+
+use crate::bundle::read_manifest;
+use crate::error::ImportError;
+
+pub struct ImportReport {
+    pub guild: GuildId,
+    pub events: usize,
+    pub parity_checked: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct ParityManifest {
+    guild: String,
+    batch: u64,
+    k: u8,
+    n: u8,
+    total_bytes: u64,
+    content_blake3: String,
+    shard_blake3: Vec<String>,
+    merkle_root: String,
+}
+
+/// Import one guild from an owner-produced bundle into `data_dir/guilds`.
+///
+/// The replay goes into a temporary directory that is renamed into place only
+/// after every check passes, so a refused bundle leaves no partial guild.
+pub fn import_bundle(
+    bundle: &Path,
+    data_dir: &Path,
+    server_author: AuthorId,
+) -> Result<ImportReport, ImportError> {
+    import_bundle_impl(bundle, data_dir, server_author)
+}
+
+fn import_bundle_impl(
+    bundle: &Path,
+    data_dir: &Path,
+    server_author: AuthorId,
+) -> Result<ImportReport, ImportError> {
+    let manifest = read_manifest(bundle)?;
+    let guild = parse_guild(&manifest.guild)?;
+    let founder = parse_author(&manifest.founder)?;
+
+    let source_root = bundle.join("store");
+    let source = ovvc_store::Store::open(&source_root)?;
+    let stored = source.get_guild(guild)?.ok_or_else(|| ImportError::GuildMismatch {
+        manifest: manifest.guild.clone(),
+        actual: "not present in bundle".to_string(),
+    })?;
+    if stored.founder != founder {
+        return Err(ImportError::FounderMismatch {
+            manifest: manifest.founder.clone(),
+            actual: stored.founder.to_hex(),
+        });
+    }
+
+    let guilds_dir = data_dir.join("guilds");
+    std::fs::create_dir_all(&guilds_dir).map_err(|source| ImportError::Io {
+        path: guilds_dir.clone(),
+        source,
+    })?;
+    let final_dir = guilds_dir.join(guild.to_hex());
+    if final_dir.exists() {
+        return Err(ImportError::DestinationExists { path: final_dir });
+    }
+
+    let temp = guilds_dir.join(format!(".tmp-{}-{}", guild.to_hex(), std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp);
+    let mut guard = TempDirGuard::new(temp.clone());
+    let mut dest = ovvc_store::Store::open(&temp)?;
+
+    let mut cursor = SyncCursor::start();
+    let mut events = 0usize;
+    loop {
+        let page = source.events_after(guild, cursor, 500, 8 * 1024 * 1024)?;
+        if page.events.is_empty() {
+            break;
+        }
+        for event in &page.events {
+            if dest.import_event(event.clone())? {
+                events += 1;
+            }
+        }
+        cursor = SyncCursor::after(page.events.last().expect("non-empty page"))?;
+        if !page.more {
+            break;
+        }
+    }
+
+    if !dest.roster_established(guild)? {
+        return Err(ImportError::RosterMissing);
+    }
+    let members = dest.list_members(guild)?;
+    if !members.iter().any(|member| member.author == server_author) {
+        return Err(ImportError::ServerNotMember {
+            guild,
+            server: server_author,
+        });
+    }
+
+    let parity_checked = verify_parity(bundle, guild)?;
+
+    drop(dest);
+    std::fs::rename(&temp, &final_dir).map_err(|source| ImportError::Io {
+        path: final_dir.clone(),
+        source,
+    })?;
+    guard.disarm();
+
+    Ok(ImportReport {
+        guild,
+        events,
+        parity_checked,
+    })
+}
+
+fn parse_guild(value: &str) -> Result<GuildId, ImportError> {
+    let bytes = hex::decode(value)
+        .map_err(|error| ImportError::Manifest(format!("invalid guild id {value}: {error}")))?;
+    GuildId::from_slice(&bytes)
+        .map_err(|error| ImportError::Manifest(format!("invalid guild id {value}: {error}")))
+}
+
+fn parse_author(value: &str) -> Result<AuthorId, ImportError> {
+    let bytes = hex::decode(value)
+        .map_err(|error| ImportError::Manifest(format!("invalid founder id {value}: {error}")))?;
+    AuthorId::from_slice(&bytes)
+        .map_err(|error| ImportError::Manifest(format!("invalid founder id {value}: {error}")))
+}
+
+fn verify_parity(bundle: &Path, guild: GuildId) -> Result<bool, ImportError> {
+    let parity_dir = bundle.join("parity");
+    if !parity_dir.is_dir() {
+        return Ok(false);
+    }
+    let entries = std::fs::read_dir(&parity_dir).map_err(|source| ImportError::Io {
+        path: parity_dir.clone(),
+        source,
+    })?;
+    let mut checked = false;
+    for entry in entries {
+        let entry = entry.map_err(|source| ImportError::Io {
+            path: parity_dir.clone(),
+            source,
+        })?;
+        let path = entry.path();
+        if path.is_dir() {
+            verify_parity_batch(&path, guild)?;
+            checked = true;
+        }
+    }
+    Ok(checked)
+}
+
+fn verify_parity_batch(dir: &Path, guild: GuildId) -> Result<(), ImportError> {
+    let manifest_path = dir.join("manifest.toml");
+    let text = std::fs::read_to_string(&manifest_path).map_err(|error| ImportError::Parity {
+        batch: 0,
+        detail: format!("{}: {error}", manifest_path.display()),
+    })?;
+    let manifest: ParityManifest =
+        toml::from_str(&text).map_err(|error| ImportError::Parity {
+            batch: 0,
+            detail: format!("{}: {error}", manifest_path.display()),
+        })?;
+    let batch = manifest.batch;
+
+    if manifest.guild != guild.to_hex() {
+        return Err(ImportError::Parity {
+            batch,
+            detail: format!(
+                "batch guild {} does not match {}",
+                manifest.guild,
+                guild.to_hex()
+            ),
+        });
+    }
+    if manifest.shard_blake3.len() != manifest.n as usize {
+        return Err(ImportError::Parity {
+            batch,
+            detail: format!(
+                "{} shard hashes for n={}",
+                manifest.shard_blake3.len(),
+                manifest.n
+            ),
+        });
+    }
+
+    let mut shard_hashes = Vec::with_capacity(manifest.shard_blake3.len());
+    for value in &manifest.shard_blake3 {
+        shard_hashes.push(decode_hash(value, batch, "shard hash")?);
+    }
+    let merkle_root = decode_hash(&manifest.merkle_root, batch, "merkle root")?;
+
+    let shard_manifest = ShardManifest {
+        guild_id: *guild.as_bytes(),
+        batch_id: batch,
+        k: manifest.k,
+        n: manifest.n,
+        total_bytes: manifest.total_bytes,
+        shard_hashes,
+        merkle_root,
+    };
+    if !shard_manifest.merkle_root_matches() {
+        return Err(ImportError::Parity {
+            batch,
+            detail: "merkle root does not match the shard hashes".to_string(),
+        });
+    }
+
+    let mut shards: Vec<Option<Shard>> = vec![None; manifest.n as usize];
+    for (index, slot) in shards.iter_mut().enumerate() {
+        let path = dir.join(format!("shard-{index}.bin"));
+        if let Ok(bytes) = std::fs::read(&path) {
+            *slot = Some(Shard {
+                index: index as u8,
+                bytes,
+            });
+        }
+    }
+
+    let bytes = reconstruct(&shard_manifest, &shards).map_err(|error| ImportError::Parity {
+        batch,
+        detail: error.to_string(),
+    })?;
+    let got = blake3::hash(&bytes).to_hex().to_string();
+    if got != manifest.content_blake3 {
+        return Err(ImportError::Parity {
+            batch,
+            detail: format!(
+                "content hash {got} does not match {}",
+                manifest.content_blake3
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn decode_hash(value: &str, batch: u64, what: &str) -> Result<[u8; 32], ImportError> {
+    let bytes = hex::decode(value).map_err(|error| ImportError::Parity {
+        batch,
+        detail: format!("{what}: {error}"),
+    })?;
+    bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| ImportError::Parity {
+            batch,
+            detail: format!("{what} is not 32 bytes"),
+        })
+}
+
+struct TempDirGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempDirGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+}

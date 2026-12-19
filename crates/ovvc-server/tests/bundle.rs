@@ -1,0 +1,231 @@
+//! Owner-produced bundle import: roster, membership, parity and atomicity.
+
+mod support;
+
+use std::path::{Path, PathBuf};
+
+use ovvc_core::{GuildId, Identity, Storage};
+use ovvc_server_core::{ImportError, import_bundle};
+use support::{create_guild, guild_root, identity};
+
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+fn make_bundle(
+    root: &Path,
+    source: &Path,
+    id: GuildId,
+    founder: &Identity,
+    parity: Option<&[u8]>,
+) -> PathBuf {
+    let bundle = root.join("bundle");
+    std::fs::create_dir_all(&bundle).unwrap();
+    copy_dir(source, &bundle.join("store"));
+    let manifest = format!(
+        "format = 1\nguild = \"{}\"\nfounder = \"{}\"\n",
+        id.to_hex(),
+        founder.author_id()
+    );
+    std::fs::write(bundle.join("manifest.toml"), manifest).unwrap();
+    if let Some(content) = parity {
+        write_parity(&bundle, id, content);
+    }
+    bundle
+}
+
+fn write_parity(bundle: &Path, id: GuildId, content: &[u8]) {
+    let (manifest, shards) = ovvc_erasure::encode(content, 2, 3, *id.as_bytes(), 0).unwrap();
+    let dir = bundle.join("parity").join("0");
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut text = format!(
+        "guild = \"{}\"\nbatch = 0\nk = 2\nn = 3\ntotal_bytes = {}\n",
+        id.to_hex(),
+        content.len()
+    );
+    text.push_str(&format!(
+        "content_blake3 = \"{}\"\n",
+        blake3::hash(content).to_hex()
+    ));
+    text.push_str(&format!(
+        "merkle_root = \"{}\"\n",
+        hex::encode(manifest.merkle_root)
+    ));
+    text.push_str("shard_blake3 = [");
+    for (index, hash) in manifest.shard_hashes.iter().enumerate() {
+        if index > 0 {
+            text.push_str(", ");
+        }
+        text.push_str(&format!("\"{}\"", hex::encode(hash)));
+    }
+    text.push_str("]\n");
+    std::fs::write(dir.join("manifest.toml"), text).unwrap();
+
+    for shard in &shards {
+        std::fs::write(dir.join(format!("shard-{}.bin", shard.index)), &shard.bytes).unwrap();
+    }
+}
+
+fn no_partial_guild(dest: &Path, id: GuildId) {
+    assert!(
+        !guild_root(dest, id).exists(),
+        "a refused import must not create the guild directory"
+    );
+    if let Ok(entries) = std::fs::read_dir(dest.join("guilds")) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            assert!(
+                !name.to_string_lossy().starts_with(".tmp-"),
+                "a refused import left a temp directory: {name:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_valid_bundle_imports() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = identity(1);
+    let server = identity(2);
+    let id = GuildId([7; 32]);
+    let source = create_guild(
+        dir.path().join("peer").as_path(),
+        id,
+        &owner,
+        Some(&server),
+    );
+    let bundle = make_bundle(dir.path(), &source, id, &owner, None);
+    let dest = dir.path().join("server");
+
+    let report = import_bundle(&bundle, &dest, server.author_id()).unwrap();
+    assert_eq!(report.guild, id);
+    assert!(report.events > 0);
+    assert!(!report.parity_checked);
+    assert!(guild_root(&dest, id).exists());
+}
+
+#[test]
+fn a_bundle_without_the_server_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = identity(1);
+    let server = identity(2);
+    let id = GuildId([8; 32]);
+    let source = create_guild(dir.path().join("peer").as_path(), id, &owner, None);
+    let bundle = make_bundle(dir.path(), &source, id, &owner, None);
+    let dest = dir.path().join("server");
+
+    let error = import_bundle(&bundle, &dest, server.author_id()).err().unwrap();
+    assert!(matches!(error, ImportError::ServerNotMember { .. }));
+    no_partial_guild(&dest, id);
+}
+
+#[test]
+fn bad_parity_is_refused_and_leaves_no_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = identity(1);
+    let server = identity(2);
+    let id = GuildId([9; 32]);
+    let source = create_guild(
+        dir.path().join("peer").as_path(),
+        id,
+        &owner,
+        Some(&server),
+    );
+    let content = vec![42u8; 256];
+    let bundle = make_bundle(dir.path(), &source, id, &owner, Some(&content));
+    let dest = dir.path().join("server");
+
+    // k = 2, n = 3: corrupt two shards so only one valid shard remains.
+    for shard in ["shard-0.bin", "shard-1.bin"] {
+        let path = bundle.join("parity").join("0").join(shard);
+        let mut bytes = std::fs::read(&path).unwrap();
+        let last = bytes.last_mut().unwrap();
+        *last ^= 0xff;
+        std::fs::write(&path, bytes).unwrap();
+    }
+
+    let error = import_bundle(&bundle, &dest, server.author_id()).err().unwrap();
+    assert!(matches!(error, ImportError::Parity { .. }), "got {error}");
+    no_partial_guild(&dest, id);
+}
+
+#[test]
+fn a_bundle_without_a_roster_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = identity(1);
+    let server = identity(2);
+    let id = GuildId([10; 32]);
+
+    let root = guild_root(&dir.path().join("peer"), id);
+    std::fs::create_dir_all(&root).unwrap();
+    let mut store = ovvc_store::Store::open(&root).unwrap();
+    store
+        .create_guild_with_id(id, "test", "owner", &owner)
+        .unwrap();
+    store
+        .append_member_joined(id, "server", &server)
+        .unwrap();
+    drop(store);
+
+    let bundle = make_bundle(dir.path(), &root, id, &owner, None);
+    let dest = dir.path().join("server");
+    let error = import_bundle(&bundle, &dest, server.author_id()).err().unwrap();
+    assert!(matches!(error, ImportError::RosterMissing));
+    no_partial_guild(&dest, id);
+}
+
+#[test]
+fn founder_mismatch_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = identity(1);
+    let server = identity(2);
+    let id = GuildId([11; 32]);
+    let source = create_guild(
+        dir.path().join("peer").as_path(),
+        id,
+        &owner,
+        Some(&server),
+    );
+    let bundle = make_bundle(dir.path(), &source, id, &owner, None);
+    let manifest = format!(
+        "format = 1\nguild = \"{}\"\nfounder = \"{}\"\n",
+        id.to_hex(),
+        identity(9).author_id()
+    );
+    std::fs::write(bundle.join("manifest.toml"), manifest).unwrap();
+
+    let dest = dir.path().join("server");
+    let error = import_bundle(&bundle, &dest, server.author_id()).err().unwrap();
+    assert!(matches!(error, ImportError::FounderMismatch { .. }));
+    no_partial_guild(&dest, id);
+}
+
+#[test]
+fn an_existing_destination_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = identity(1);
+    let server = identity(2);
+    let id = GuildId([12; 32]);
+    let source = create_guild(
+        dir.path().join("peer").as_path(),
+        id,
+        &owner,
+        Some(&server),
+    );
+    let bundle = make_bundle(dir.path(), &source, id, &owner, None);
+    let dest = dir.path().join("server");
+    std::fs::create_dir_all(guild_root(&dest, id)).unwrap();
+
+    let error = import_bundle(&bundle, &dest, server.author_id()).err().unwrap();
+    assert!(matches!(error, ImportError::DestinationExists { .. }));
+}
