@@ -19,7 +19,7 @@ clap = { version = "4", features = ["derive", "env"] }
 directories = "6"
 futures = "0.3"
 hex = "0.4"
-libp2p = { version = "0.56", features = ["tokio", "tcp", "noise", "yamux", "identify", "ping", "relay", "macros", "ed25519"] }
+libp2p = { version = "0.57.1", features = ["tokio", "tcp", "noise", "yamux", "identify", "ping", "relay", "macros", "ed25519"] }
 serde = { version = "1", features = ["derive"] }
 tempfile = "3"
 thiserror = "2"
