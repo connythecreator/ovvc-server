@@ -1,0 +1,37 @@
+[workspace]
+resolver = "3"
+members = ["crates/ovvc-server", "crates/ovvc-server-core"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+rust-version = "1.95"
+readme = "README.md"
+keywords = ["chat", "p2p", "libp2p", "voice", "serverless"]
+categories = ["network-programming", "cryptography", "multimedia::audio"]
+publish = false
+
+[workspace.dependencies]
+anyhow = "1"
+blake3 = { version = "1", features = ["pure"] }
+clap = { version = "4", features = ["derive", "env"] }
+directories = "6"
+futures = "0.3"
+hex = "0.4"
+libp2p = { version = "0.56", features = ["tokio", "tcp", "noise", "yamux", "identify", "ping", "relay", "macros", "ed25519"] }
+serde = { version = "1", features = ["derive"] }
+tempfile = "3"
+thiserror = "2"
+toml = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time", "net"] }
+ovvc-core = { path = "../ovvc-utils/crates/ovvc-core" }
+ovvc-erasure = { path = "../ovvc-utils/crates/ovvc-erasure" }
+ovvc-store = { path = "../ovvc-utils/crates/ovvc-store" }
+ovvc-net = { path = "../ovvc-utils/crates/ovvc-net" }
+
+# Same vendored patch as the foundation workspace. Without it libp2p-noise
+# selects the ring resolver and asks for a C toolchain, which the no-native-build
+# rule forbids.
+[patch.crates-io]
+libp2p-noise = { path = "../ovvc-utils/vendor/libp2p-noise" }

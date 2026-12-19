@@ -1,0 +1,32 @@
+[package]
+name = "ovvc-server"
+description = "Optional relay and coordination server for ovvc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "ovvc-server"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+directories.workspace = true
+ovvc-core.workspace = true
+ovvc-server-core = { path = "../ovvc-server-core" }
+tokio.workspace = true
+
+[dev-dependencies]
+blake3.workspace = true
+hex.workspace = true
+libp2p.workspace = true
+ovvc-core.workspace = true
+ovvc-erasure.workspace = true
+ovvc-store.workspace = true
+tempfile.workspace = true
