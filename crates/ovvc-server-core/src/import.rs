@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use ovvc_core::{AuthorId, GuildId, Storage, SyncCursor};
+use ovvc_core::{AuthorId, GuildId, SignedEvent, Storage, SyncCursor};
 use ovvc_erasure::{Shard, ShardManifest, reconstruct};
 use serde::Deserialize;
 
@@ -76,12 +76,15 @@ fn import_bundle_impl(
 
     let mut cursor = SyncCursor::start();
     let mut events = 0usize;
+    let mut log = Vec::new();
     loop {
         let page = source.events_after(guild, cursor, 500, 8 * 1024 * 1024)?;
         if page.events.is_empty() {
             break;
         }
         for event in &page.events {
+            ensure_event_guild(event, guild)?;
+            log.extend_from_slice(event.id()?.as_bytes());
             if dest.import_event(event.clone())? {
                 events += 1;
             }
@@ -103,7 +106,10 @@ fn import_bundle_impl(
         });
     }
 
-    let parity_checked = verify_parity(bundle, guild)?;
+    // Parity is bound to the imported log: the shards reconstruct to the
+    // concatenated event ids, whose BLAKE3 is the manifest's content hash.
+    let log_digest = blake3::hash(&log).to_hex().to_string();
+    let parity_checked = verify_parity(bundle, guild, &log, &log_digest)?;
 
     drop(dest);
     std::fs::rename(&temp, &final_dir).map_err(|source| ImportError::Io {
@@ -117,6 +123,20 @@ fn import_bundle_impl(
         events,
         parity_checked,
     })
+}
+
+/// Reject an event whose signed body names a guild other than the one being
+/// imported. `events_after` filters by the store index, but the body is the
+/// authority, and a tampered store can return a validly signed event for
+/// another guild.
+pub fn ensure_event_guild(event: &SignedEvent, guild: GuildId) -> Result<(), ImportError> {
+    if event.body.guild_id != guild {
+        return Err(ImportError::EventGuild {
+            expected: guild,
+            found: event.body.guild_id,
+        });
+    }
+    Ok(())
 }
 
 fn parse_guild(value: &str) -> Result<GuildId, ImportError> {
@@ -133,7 +153,12 @@ fn parse_author(value: &str) -> Result<AuthorId, ImportError> {
         .map_err(|error| ImportError::Manifest(format!("invalid founder id {value}: {error}")))
 }
 
-fn verify_parity(bundle: &Path, guild: GuildId) -> Result<bool, ImportError> {
+fn verify_parity(
+    bundle: &Path,
+    guild: GuildId,
+    log: &[u8],
+    log_digest: &str,
+) -> Result<bool, ImportError> {
     let parity_dir = bundle.join("parity");
     if !parity_dir.is_dir() {
         return Ok(false);
@@ -150,14 +175,19 @@ fn verify_parity(bundle: &Path, guild: GuildId) -> Result<bool, ImportError> {
         })?;
         let path = entry.path();
         if path.is_dir() {
-            verify_parity_batch(&path, guild)?;
+            verify_parity_batch(&path, guild, log, log_digest)?;
             checked = true;
         }
     }
     Ok(checked)
 }
 
-fn verify_parity_batch(dir: &Path, guild: GuildId) -> Result<(), ImportError> {
+fn verify_parity_batch(
+    dir: &Path,
+    guild: GuildId,
+    log: &[u8],
+    log_digest: &str,
+) -> Result<(), ImportError> {
     let manifest_path = dir.join("manifest.toml");
     let text = std::fs::read_to_string(&manifest_path).map_err(|error| ImportError::Parity {
         batch: 0,
@@ -169,6 +199,13 @@ fn verify_parity_batch(dir: &Path, guild: GuildId) -> Result<(), ImportError> {
             detail: format!("{}: {error}", manifest_path.display()),
         })?;
     let batch = manifest.batch;
+
+    if manifest.content_blake3 != log_digest {
+        return Err(ImportError::Parity {
+            batch,
+            detail: "parity content does not match the imported event log".to_string(),
+        });
+    }
 
     if manifest.guild != guild.to_hex() {
         return Err(ImportError::Parity {
@@ -228,6 +265,12 @@ fn verify_parity_batch(dir: &Path, guild: GuildId) -> Result<(), ImportError> {
         batch,
         detail: error.to_string(),
     })?;
+    if bytes.as_slice() != log {
+        return Err(ImportError::Parity {
+            batch,
+            detail: "reconstructed content differs from the imported event log".to_string(),
+        });
+    }
     let got = blake3::hash(&bytes).to_hex().to_string();
     if got != manifest.content_blake3 {
         return Err(ImportError::Parity {

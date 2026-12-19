@@ -29,6 +29,8 @@ pub enum ImportError {
     GuildMismatch { manifest: String, actual: String },
     #[error("bundle founder {manifest} does not match the stored founder {actual}")]
     FounderMismatch { manifest: String, actual: String },
+    #[error("event for guild {found} appeared while importing guild {expected}")]
+    EventGuild { expected: GuildId, found: GuildId },
     #[error(
         "bundle has no RosterAdopted marker; the owner must run \
          `ovvc guild adopt-roster <guild>` before export"

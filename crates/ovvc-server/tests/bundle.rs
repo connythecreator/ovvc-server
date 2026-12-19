@@ -4,8 +4,8 @@ mod support;
 
 use std::path::{Path, PathBuf};
 
-use ovvc_core::{GuildId, Identity, Storage};
-use ovvc_server_core::{ImportError, import_bundle};
+use ovvc_core::{GuildId, Identity, Storage, SyncCursor};
+use ovvc_server_core::{ImportError, ensure_event_guild, import_bundle};
 use support::{create_guild, guild_root, identity};
 
 fn copy_dir(from: &Path, to: &Path) {
@@ -26,7 +26,7 @@ fn make_bundle(
     source: &Path,
     id: GuildId,
     founder: &Identity,
-    parity: Option<&[u8]>,
+    parity: bool,
 ) -> PathBuf {
     let bundle = root.join("bundle");
     std::fs::create_dir_all(&bundle).unwrap();
@@ -37,10 +37,32 @@ fn make_bundle(
         founder.author_id()
     );
     std::fs::write(bundle.join("manifest.toml"), manifest).unwrap();
-    if let Some(content) = parity {
-        write_parity(&bundle, id, content);
+    if parity {
+        let content = log_content(source, id);
+        write_parity(&bundle, id, &content);
     }
     bundle
+}
+
+/// The parity content the server binds to: every event id in log order.
+fn log_content(source: &Path, guild: GuildId) -> Vec<u8> {
+    let store = ovvc_store::Store::open(source).unwrap();
+    let mut cursor = SyncCursor::start();
+    let mut content = Vec::new();
+    loop {
+        let page = store.events_after(guild, cursor, 500, 8 * 1024 * 1024).unwrap();
+        if page.events.is_empty() {
+            break;
+        }
+        for event in &page.events {
+            content.extend_from_slice(event.id().unwrap().as_bytes());
+        }
+        cursor = SyncCursor::after(page.events.last().unwrap()).unwrap();
+        if !page.more {
+            break;
+        }
+    }
+    content
 }
 
 fn write_parity(bundle: &Path, id: GuildId, content: &[u8]) {
@@ -104,7 +126,7 @@ fn a_valid_bundle_imports() {
         &owner,
         Some(&server),
     );
-    let bundle = make_bundle(dir.path(), &source, id, &owner, None);
+    let bundle = make_bundle(dir.path(), &source, id, &owner, false);
     let dest = dir.path().join("server");
 
     let report = import_bundle(&bundle, &dest, server.author_id()).unwrap();
@@ -115,13 +137,33 @@ fn a_valid_bundle_imports() {
 }
 
 #[test]
+fn a_valid_parity_batch_is_checked() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = identity(1);
+    let server = identity(2);
+    let id = GuildId([13; 32]);
+    let source = create_guild(
+        dir.path().join("peer").as_path(),
+        id,
+        &owner,
+        Some(&server),
+    );
+    let bundle = make_bundle(dir.path(), &source, id, &owner, true);
+    let dest = dir.path().join("server");
+
+    let report = import_bundle(&bundle, &dest, server.author_id()).unwrap();
+    assert!(report.parity_checked);
+    assert!(guild_root(&dest, id).exists());
+}
+
+#[test]
 fn a_bundle_without_the_server_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let owner = identity(1);
     let server = identity(2);
     let id = GuildId([8; 32]);
     let source = create_guild(dir.path().join("peer").as_path(), id, &owner, None);
-    let bundle = make_bundle(dir.path(), &source, id, &owner, None);
+    let bundle = make_bundle(dir.path(), &source, id, &owner, false);
     let dest = dir.path().join("server");
 
     let error = import_bundle(&bundle, &dest, server.author_id()).err().unwrap();
@@ -141,8 +183,7 @@ fn bad_parity_is_refused_and_leaves_no_directory() {
         &owner,
         Some(&server),
     );
-    let content = vec![42u8; 256];
-    let bundle = make_bundle(dir.path(), &source, id, &owner, Some(&content));
+    let bundle = make_bundle(dir.path(), &source, id, &owner, true);
     let dest = dir.path().join("server");
 
     // k = 2, n = 3: corrupt two shards so only one valid shard remains.
@@ -157,6 +198,55 @@ fn bad_parity_is_refused_and_leaves_no_directory() {
     let error = import_bundle(&bundle, &dest, server.author_id()).err().unwrap();
     assert!(matches!(error, ImportError::Parity { .. }), "got {error}");
     no_partial_guild(&dest, id);
+}
+
+#[test]
+fn parity_over_unrelated_bytes_is_refused_and_leaves_no_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = identity(1);
+    let server = identity(2);
+    let id = GuildId([14; 32]);
+    let source = create_guild(
+        dir.path().join("peer").as_path(),
+        id,
+        &owner,
+        Some(&server),
+    );
+    let bundle = make_bundle(dir.path(), &source, id, &owner, false);
+    // Internally consistent parity over bytes that are not the event log.
+    write_parity(&bundle, id, &vec![42u8; 256]);
+    let dest = dir.path().join("server");
+
+    let error = import_bundle(&bundle, &dest, server.author_id()).err().unwrap();
+    assert!(matches!(error, ImportError::Parity { .. }), "got {error}");
+    no_partial_guild(&dest, id);
+}
+
+#[test]
+fn an_event_from_another_guild_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = identity(1);
+    let guild_a = GuildId([15; 32]);
+    let guild_b = GuildId([16; 32]);
+    let root = dir.path().join("peer");
+    std::fs::create_dir_all(&root).unwrap();
+    let mut store = ovvc_store::Store::open(&root).unwrap();
+    store
+        .create_guild_with_id(guild_a, "a", "owner", &owner)
+        .unwrap();
+    store
+        .create_guild_with_id(guild_b, "b", "owner", &owner)
+        .unwrap();
+    let page = store
+        .events_after(guild_b, SyncCursor::start(), 10, 1 << 20)
+        .unwrap();
+    let event = page.events.first().expect("guild b has events").clone();
+
+    assert!(ensure_event_guild(&event, guild_b).is_ok());
+    assert!(matches!(
+        ensure_event_guild(&event, guild_a).unwrap_err(),
+        ImportError::EventGuild { .. }
+    ));
 }
 
 #[test]
@@ -177,7 +267,7 @@ fn a_bundle_without_a_roster_is_refused() {
         .unwrap();
     drop(store);
 
-    let bundle = make_bundle(dir.path(), &root, id, &owner, None);
+    let bundle = make_bundle(dir.path(), &root, id, &owner, false);
     let dest = dir.path().join("server");
     let error = import_bundle(&bundle, &dest, server.author_id()).err().unwrap();
     assert!(matches!(error, ImportError::RosterMissing));
@@ -196,7 +286,7 @@ fn founder_mismatch_is_refused() {
         &owner,
         Some(&server),
     );
-    let bundle = make_bundle(dir.path(), &source, id, &owner, None);
+    let bundle = make_bundle(dir.path(), &source, id, &owner, false);
     let manifest = format!(
         "format = 1\nguild = \"{}\"\nfounder = \"{}\"\n",
         id.to_hex(),
@@ -222,7 +312,7 @@ fn an_existing_destination_is_refused() {
         &owner,
         Some(&server),
     );
-    let bundle = make_bundle(dir.path(), &source, id, &owner, None);
+    let bundle = make_bundle(dir.path(), &source, id, &owner, false);
     let dest = dir.path().join("server");
     std::fs::create_dir_all(guild_root(&dest, id)).unwrap();
 
