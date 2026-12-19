@@ -3088,7 +3088,6 @@ dependencies = [
  "hex",
  "libp2p",
  "ovvc-core",
- "ovvc-erasure",
  "ovvc-net",
  "ovvc-store",
  "serde",

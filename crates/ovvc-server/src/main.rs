@@ -4,7 +4,7 @@ use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use directories::ProjectDirs;
 use ovvc_core::Identity;
-use ovvc_server_core::{run_relay, ServerConfig};
+use ovvc_server_core::{Host, run_relay, ServerConfig};
 use tokio::sync::watch;
 
 #[derive(Debug, Parser)]
@@ -135,6 +135,20 @@ async fn serve(global: &Global, args: ServeArgs) -> Result<()> {
         args.listen.clone()
     };
 
+    let host = if args.relay_only {
+        None
+    } else {
+        let mut host = Host::open(data_dir.clone(), identity.clone())?;
+        host.start_all(&config.guilds).await?;
+        let peer_id = ovvc_net::transport_identity(identity.seed())?.1;
+        for status in host.guilds() {
+            for address in &status.listening {
+                println!("listening: {address}/p2p/{peer_id}");
+            }
+        }
+        Some(host)
+    };
+
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let mut relay = if args.relay_only || config.relay {
         Some(tokio::spawn(run_relay(
@@ -148,35 +162,44 @@ async fn serve(global: &Global, args: ServeArgs) -> Result<()> {
 
     if args.relay_only {
         println!("relay-only mode: guild nodes are not started");
-    } else if !config.guilds.is_empty() {
-        println!(
-            "{} declared guild(s); guild hosting arrives with the host task",
-            config.guilds.len()
-        );
     }
 
-    match relay.as_mut() {
+    let relay_outcome: Result<()> = match relay.as_mut() {
         Some(task) => {
+            let mut outcome: Result<()> = Ok(());
             let finished_first = tokio::select! {
                 _ = wait_for_shutdown() => {
                     let _ = shutdown_tx.send(true);
                     false
                 }
                 result = &mut *task => {
-                    result??;
+                    outcome = flatten_join(result);
                     true
                 }
             };
             if !finished_first {
-                task.await??;
+                outcome = flatten_join(task.await);
             }
+            outcome
         }
         None => {
             wait_for_shutdown().await;
             println!("shutting down");
+            Ok(())
         }
+    };
+
+    if let Some(host) = host {
+        host.shutdown().await;
     }
-    Ok(())
+    relay_outcome
+}
+
+fn flatten_join(result: Result<anyhow::Result<()>, tokio::task::JoinError>) -> Result<()> {
+    match result {
+        Ok(inner) => inner,
+        Err(join) => Err(anyhow::anyhow!("relay task: {join}")),
+    }
 }
 
 fn identity_show(global: &Global) -> Result<()> {
@@ -191,8 +214,27 @@ fn identity_show(global: &Global) -> Result<()> {
     Ok(())
 }
 
-fn guild_command(_global: &Global, _command: GuildCommand) -> Result<()> {
-    bail!("guild hosting is not implemented yet")
+fn guild_command(global: &Global, command: GuildCommand) -> Result<()> {
+    match command {
+        GuildCommand::List => {
+            let path = identity_path(global)?;
+            let (identity, _) = Identity::load_or_create(&path)?;
+            let host = Host::open(resolve_data_dir(global)?, identity)?;
+            for status in host.guilds() {
+                println!(
+                    "{}  {}  listening={}  connected={}",
+                    status.id,
+                    status.name,
+                    status.listening.len(),
+                    status.connected
+                );
+            }
+            Ok(())
+        }
+        GuildCommand::Create { .. } | GuildCommand::Import { .. } => {
+            bail!("guild hosting is not implemented yet")
+        }
+    }
 }
 
 fn resolve_data_dir(global: &Global) -> Result<PathBuf> {
@@ -201,6 +243,14 @@ fn resolve_data_dir(global: &Global) -> Result<PathBuf> {
     }
     if let Some(path) = &global.config {
         return Ok(ServerConfig::load(path)?.data_dir);
+    }
+    // An explicit identity path names its own data root, which keeps a
+    // test or portable install from touching the platform data directory.
+    if let Some(path) = &global.identity
+        && let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        return Ok(parent.to_path_buf());
     }
     let dirs = ProjectDirs::from("org", "ovvc", "ovvc")
         .context("could not determine a data directory; pass --data-dir")?;

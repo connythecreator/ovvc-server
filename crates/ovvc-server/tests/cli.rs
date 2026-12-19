@@ -1,6 +1,10 @@
 //! The optional relay server's argument surface and startup validation.
 
+mod support;
+
 use std::process::Command;
+
+use ovvc_core::GuildId;
 
 const BIN: &str = env!("CARGO_BIN_EXE_ovvc-server");
 
@@ -29,6 +33,35 @@ fn identity_show_prints_author_and_peer() {
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("author:"), "missing author in {text}");
     assert!(text.contains("peer:"), "missing peer in {text}");
+}
+
+#[test]
+fn guild_list_prints_a_roster_established_guild() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = GuildId([7; 32]);
+    support::create_guild(
+        dir.path(),
+        id,
+        &support::identity(1),
+        Some(&support::identity(2)),
+    );
+
+    let out = Command::new(BIN)
+        .args(["guild", "list", "--data-dir"])
+        .arg(dir.path())
+        .arg("--identity")
+        .arg(dir.path().join("server.key"))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "guild list failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains(&id.to_hex()), "missing guild id in {text}");
+    assert!(text.contains("test"), "missing guild name in {text}");
+    assert!(text.contains("listening=0"), "missing status in {text}");
 }
 
 #[test]
