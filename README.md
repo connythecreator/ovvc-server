@@ -28,7 +28,7 @@ the bundle with their founder key, which the server never stores:
 
 ```sh
 ovvc-server guild seal --bundle <dir> --founder-key <owner-key>
-ovvc-server guild create --bundle <dir>
+ovvc-server guild create --bundle <dir> --expect-head <event-id>
 ```
 
 `guild create` verifies the founder's signature over the head, replays the
@@ -36,9 +36,10 @@ events, requires the roster and the server's own membership, and refuses a
 truncated or rolled-back head. The accepted head is recorded under
 `<data-dir>/heads/` so a later import cannot move backwards.
 
-A fresh data directory has no recorded head, so it cannot tell an old but
-validly signed bundle from the current one. Pin the head you trust from
-another member when that matters:
+`--expect-head` is required: a fresh data directory has no recorded head, so it
+cannot otherwise tell an old but validly signed bundle from the current one.
+Take the head from the owner or another member out of band. The import refuses
+a bundle whose signed head differs.
 
 ```sh
 ovvc-server guild import --guild <id> --bundle <dir> --expect-head <event-id>

@@ -5,8 +5,8 @@ use clap::{Args, Parser, Subcommand};
 use directories::ProjectDirs;
 use ovvc_core::{EventId, GuildId, Identity};
 use ovvc_server_core::{
-    Host, ImportReport, ServerConfig, create_private_dir, import_bundle, import_bundle_with,
-    run_relay, seal_bundle,
+    Host, ImportReport, ServerConfig, create_private_dir, import_bundle_with, run_relay,
+    seal_bundle,
 };
 use tokio::sync::watch;
 
@@ -73,6 +73,10 @@ enum GuildCommand {
     Create {
         #[arg(long)]
         bundle: PathBuf,
+        /// The head you trust from the owner. Required: a fresh server cannot
+        /// otherwise tell an old bundle from the current one.
+        #[arg(long)]
+        expect_head: String,
     },
     /// Sign a bundle's head with the founder's key.
     Seal {
@@ -90,7 +94,7 @@ enum GuildCommand {
         bundle: PathBuf,
         #[arg(long)]
         from: Option<String>,
-        /// The head you trust from another member. A fresh server otherwise
+        /// The head you trust from another member. Required: a fresh server
         /// cannot tell an old signed bundle from the current one.
         #[arg(long)]
         expect_head: Option<String>,
@@ -154,6 +158,7 @@ async fn serve(global: &Global, args: ServeArgs) -> Result<()> {
         None
     } else {
         let mut host = Host::open(data_dir.clone(), identity.clone())?;
+        print_host_warnings(&host);
         host.start_all(&config.guilds).await?;
         let peer_id = ovvc_net::transport_identity(identity.seed())?.1;
         for status in host.guilds() {
@@ -231,6 +236,7 @@ fn guild_command(global: &Global, command: GuildCommand) -> Result<()> {
         GuildCommand::List => {
             let identity = load_identity(global)?;
             let host = Host::open(resolve_data_dir(global)?, identity)?;
+            print_host_warnings(&host);
             for status in host.guilds() {
                 println!(
                     "{}  {}  listening={}  connected={}",
@@ -243,9 +249,19 @@ fn guild_command(global: &Global, command: GuildCommand) -> Result<()> {
             print_scope_note();
             Ok(())
         }
-        GuildCommand::Create { bundle } => {
+        GuildCommand::Create {
+            bundle,
+            expect_head,
+        } => {
+            let expected_head = parse_event_id(&expect_head)?;
             let identity = load_identity(global)?;
-            let report = import_bundle(&bundle, &resolve_data_dir(global)?, identity.author_id())?;
+            let report = import_bundle_with(
+                &bundle,
+                &resolve_data_dir(global)?,
+                identity.author_id(),
+                None,
+                Some(expected_head),
+            )?;
             print_report(&report);
             Ok(())
         }
@@ -269,15 +285,21 @@ fn guild_command(global: &Global, command: GuildCommand) -> Result<()> {
                     "live fetch from {peer} for guild {guild} is not implemented yet; use --bundle"
                 );
             }
+            let Some(expect_head) = expect_head else {
+                bail!(
+                    "--expect-head is required: pass the head you trust from the owner \
+                     or another member, so an old bundle cannot be imported as current"
+                );
+            };
             let expected = parse_guild_id(&guild)?;
-            let expected_head = expect_head.as_deref().map(parse_event_id).transpose()?;
+            let expected_head = parse_event_id(&expect_head)?;
             let identity = load_identity(global)?;
             let report = import_bundle_with(
                 &bundle,
                 &resolve_data_dir(global)?,
                 identity.author_id(),
                 Some(expected),
-                expected_head,
+                Some(expected_head),
             )?;
             print_report(&report);
             Ok(())
@@ -293,6 +315,16 @@ fn parse_guild_id(value: &str) -> Result<GuildId> {
 fn parse_event_id(value: &str) -> Result<EventId> {
     let bytes = hex::decode(value).context("invalid event id")?;
     EventId::from_slice(&bytes).context("invalid event id")
+}
+
+fn print_host_warnings(host: &Host) {
+    for warning in host.warnings() {
+        eprintln!(
+            "warning: skipped guild directory {}: {}",
+            warning.dir.display(),
+            warning.reason
+        );
+    }
 }
 
 fn print_scope_note() {

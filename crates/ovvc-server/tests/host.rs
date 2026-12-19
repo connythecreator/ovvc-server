@@ -7,7 +7,7 @@ use ovvc_server_core::{GuildConfig, GuildMode, Host, HostError};
 use support::{create_guild, guild_root, identity};
 
 #[tokio::test]
-async fn open_refuses_a_guild_directory_without_a_roster() {
+async fn a_guild_directory_without_a_roster_is_skipped() {
     let dir = tempfile::tempdir().unwrap();
     let id = GuildId([7; 32]);
     let root = guild_root(dir.path(), id);
@@ -18,10 +18,14 @@ async fn open_refuses_a_guild_directory_without_a_roster() {
         .unwrap();
     drop(store);
 
-    let error = Host::open(dir.path().to_path_buf(), identity(2))
-        .err()
-        .expect("a guild without a roster must be refused");
-    assert!(matches!(error, HostError::RosterMissing { .. }));
+    let host = Host::open(dir.path().to_path_buf(), identity(2)).unwrap();
+    assert!(host.guilds().is_empty(), "the guild must not be hosted");
+    assert_eq!(host.warnings().len(), 1);
+    assert!(
+        host.warnings()[0].reason.contains("RosterAdopted"),
+        "unexpected warning: {}",
+        host.warnings()[0].reason
+    );
 }
 
 #[tokio::test]
@@ -87,19 +91,64 @@ async fn two_guilds_bind_different_ports() {
     host.shutdown().await;
 }
 
-#[allow(clippy::err_expect)]
 #[tokio::test]
-async fn open_refuses_a_guild_without_the_server() {
+async fn a_guild_without_the_server_is_skipped() {
     let dir = tempfile::tempdir().unwrap();
     let owner = identity(1);
     let server = identity(2);
     let id = GuildId([13; 32]);
     create_guild(dir.path(), id, &owner, None);
 
-    let error = Host::open(dir.path().to_path_buf(), server)
-        .err()
-        .expect("a guild without the server must be refused");
-    assert!(matches!(error, HostError::ServerNotMember { .. }));
+    let host = Host::open(dir.path().to_path_buf(), server).unwrap();
+    assert!(host.guilds().is_empty(), "the guild must not be hosted");
+    assert_eq!(host.warnings().len(), 1);
+    assert!(
+        host.warnings()[0].reason.contains("not a member"),
+        "unexpected warning: {}",
+        host.warnings()[0].reason
+    );
+}
+
+#[tokio::test]
+async fn one_broken_guild_does_not_stop_the_others() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = identity(1);
+    let server = identity(2);
+    let good = GuildId([7; 32]);
+    create_guild(dir.path(), good, &owner, Some(&server));
+
+    let broken = guild_root(dir.path(), GuildId([9; 32]));
+    std::fs::create_dir_all(&broken).unwrap();
+
+    let host = Host::open(dir.path().to_path_buf(), server).unwrap();
+    assert_eq!(host.guilds().len(), 1, "the good guild must still start");
+    assert_eq!(host.guilds()[0].id, good);
+    assert_eq!(host.warnings().len(), 1);
+    assert!(host.warnings()[0].dir.ends_with(GuildId([9; 32]).to_hex()));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_symlinked_guild_directory_is_skipped() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = identity(1);
+    let server = identity(2);
+    let id = GuildId([7; 32]);
+    let source = create_guild(&dir.path().join("peer"), id, &owner, Some(&server));
+
+    let data = dir.path().join("server");
+    let guilds = data.join("guilds");
+    std::fs::create_dir_all(&guilds).unwrap();
+    std::os::unix::fs::symlink(&source, guilds.join(id.to_hex())).unwrap();
+
+    let host = Host::open(data, server).unwrap();
+    assert!(host.guilds().is_empty(), "a symlinked guild is not hosted");
+    assert_eq!(host.warnings().len(), 1);
+    assert!(
+        host.warnings()[0].reason.contains("symlink"),
+        "unexpected warning: {}",
+        host.warnings()[0].reason
+    );
 }
 
 #[allow(clippy::err_expect)]

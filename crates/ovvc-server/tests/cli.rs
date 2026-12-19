@@ -62,6 +62,37 @@ fn guild_list_prints_a_roster_established_guild() {
 }
 
 #[test]
+fn guild_import_requires_an_expected_head() {
+    let dir = tempfile::tempdir().unwrap();
+    let guild = GuildId([7; 32]).to_hex();
+    let out = Command::new(BIN)
+        .args(["guild", "import", "--guild", &guild, "--bundle"])
+        .arg(dir.path().join("bundle"))
+        .arg("--data-dir")
+        .arg(dir.path())
+        .arg("--identity")
+        .arg(dir.path().join("server.key"))
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("--expect-head"), "stderr: {stderr}");
+}
+
+#[test]
+fn guild_create_requires_an_expected_head() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = Command::new(BIN)
+        .args(["guild", "create", "--bundle"])
+        .arg(dir.path().join("bundle"))
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("expect-head"), "stderr: {stderr}");
+}
+
+#[test]
 fn guild_import_from_a_peer_is_not_implemented() {
     let dir = tempfile::tempdir().unwrap();
     let guild = GuildId([7; 32]).to_hex();
