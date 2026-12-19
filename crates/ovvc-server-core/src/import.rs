@@ -47,6 +47,7 @@ fn import_bundle_impl(
     let founder = parse_author(&manifest.founder)?;
 
     let source_root = bundle.join("store");
+    reject_links(&source_root, "bundle store")?;
     let source = ovvc_store::Store::open(&source_root)?;
     let stored = source.get_guild(guild)?.ok_or_else(|| ImportError::GuildMismatch {
         manifest: manifest.guild.clone(),
@@ -95,7 +96,7 @@ fn import_bundle_impl(
         }
     }
 
-    if !dest.roster_established(guild)? {
+    if !dest.roster_established(guild)? || dest.roster_adoption(guild)?.is_none() {
         return Err(ImportError::RosterMissing);
     }
     let members = dest.list_members(guild)?;
@@ -139,8 +140,56 @@ pub fn ensure_event_guild(event: &SignedEvent, guild: GuildId) -> Result<(), Imp
     Ok(())
 }
 
-fn parse_guild(value: &str) -> Result<GuildId, ImportError> {
-    let bytes = hex::decode(value)
+/// Reject a source store that contains a symlink, junction, FIFO or socket.
+///
+/// The bundle is a plain directory tree. `Store::open` follows a symlinked
+/// root or index, chmods the target and writes through it, so the check runs
+/// before the store is opened.
+fn reject_links(path: &Path, label: &str) -> Result<(), ImportError> {
+    let meta = std::fs::symlink_metadata(path).map_err(|source| ImportError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let file_type = meta.file_type();
+    if file_type.is_symlink() {
+        return Err(ImportError::UnsafeBundle {
+            path: path.to_path_buf(),
+            reason: format!("{label} is a symlink"),
+        });
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(ImportError::UnsafeBundle {
+                path: path.to_path_buf(),
+                reason: format!("{label} is a reparse point"),
+            });
+        }
+    }
+    if file_type.is_dir() {
+        let entries = std::fs::read_dir(path).map_err(|source| ImportError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|source| ImportError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+            reject_links(&entry.path(), label)?;
+        }
+    } else if !file_type.is_file() {
+        return Err(ImportError::UnsafeBundle {
+            path: path.to_path_buf(),
+            reason: format!("{label} is not a regular file or directory"),
+        });
+    }
+    Ok(())
+}
+
+fn parse_guild(value: &str) -> Result<GuildId, ImportError> {    let bytes = hex::decode(value)
         .map_err(|error| ImportError::Manifest(format!("invalid guild id {value}: {error}")))?;
     GuildId::from_slice(&bytes)
         .map_err(|error| ImportError::Manifest(format!("invalid guild id {value}: {error}")))

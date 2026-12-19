@@ -42,6 +42,8 @@ pub enum ImportError {
     DestinationExists { path: PathBuf },
     #[error("parity batch {batch}: {detail}")]
     Parity { batch: u64, detail: String },
+    #[error("unsafe bundle at {path}: {reason}")]
+    UnsafeBundle { path: PathBuf, reason: String },
     #[error("store: {0}")]
     Store(#[from] ovvc_core::CoreError),
 }

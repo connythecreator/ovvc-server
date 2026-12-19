@@ -201,8 +201,7 @@ fn bad_parity_is_refused_and_leaves_no_directory() {
 }
 
 #[test]
-fn parity_over_unrelated_bytes_is_refused_and_leaves_no_directory() {
-    let dir = tempfile::tempdir().unwrap();
+fn parity_over_unrelated_bytes_is_refused_and_leaves_no_directory() {    let dir = tempfile::tempdir().unwrap();
     let owner = identity(1);
     let server = identity(2);
     let id = GuildId([14; 32]);
@@ -318,4 +317,37 @@ fn an_existing_destination_is_refused() {
 
     let error = import_bundle(&bundle, &dest, server.author_id()).err().unwrap();
     assert!(matches!(error, ImportError::DestinationExists { .. }));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlinked_store_root_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = identity(1);
+    let server = identity(2);
+    let id = GuildId([17; 32]);
+    let source = create_guild(
+        dir.path().join("peer").as_path(),
+        id,
+        &owner,
+        Some(&server),
+    );
+    let bundle = make_bundle(dir.path(), &source, id, &owner, false);
+
+    let outside = dir.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::remove_dir_all(bundle.join("store")).unwrap();
+    std::os::unix::fs::symlink(&outside, bundle.join("store")).unwrap();
+
+    let dest = dir.path().join("server");
+    let error = import_bundle(&bundle, &dest, server.author_id()).err().unwrap();
+    assert!(
+        matches!(error, ImportError::UnsafeBundle { .. }),
+        "got {error}"
+    );
+    assert!(
+        std::fs::read_dir(&outside).unwrap().next().is_none(),
+        "the symlink target was written"
+    );
+    no_partial_guild(&dest, id);
 }
