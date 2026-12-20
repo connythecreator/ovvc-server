@@ -58,6 +58,8 @@ pub enum ImportError {
     TooLarge { detail: String },
     #[error("bundle path {path} is not a regular file: {reason}")]
     NotRegular { path: PathBuf, reason: String },
+    #[error("another import holds the lock for {0}")]
+    Busy(PathBuf),
     #[error("store: {0}")]
     Store(#[from] ovvc_core::CoreError),
 }

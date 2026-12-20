@@ -163,8 +163,8 @@ async fn serve(global: &Global, args: ServeArgs) -> Result<()> {
         None
     } else {
         let mut host = Host::open(data_dir.clone(), identity.clone())?;
-        print_host_warnings(&host);
         host.start_all(&config.guilds).await?;
+        print_host_warnings(&host);
         let peer_id = ovvc_net::transport_identity(identity.seed())?.1;
         for status in host.guilds() {
             for address in &status.listening {

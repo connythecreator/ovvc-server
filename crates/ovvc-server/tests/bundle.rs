@@ -665,3 +665,27 @@ fn a_rollback_below_the_recorded_head_is_refused() {
         .unwrap();
     assert!(matches!(error, ImportError::Rollback), "got {error}");
 }
+
+#[test]
+#[cfg(unix)]
+fn a_symlinked_parity_directory_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = identity(1);
+    let server = identity(2);
+    let id = GuildId([7; 32]);
+    let source = create_guild(dir.path().join("peer").as_path(), id, &owner, Some(&server));
+    let bundle = make_bundle(dir.path(), &source, id, &owner, true);
+    let dest = dir.path().join("server");
+
+    let parity = bundle.join("parity");
+    let real = bundle.join("parity-real");
+    std::fs::rename(&parity, &real).unwrap();
+    std::os::unix::fs::symlink(&real, &parity).unwrap();
+
+    let error = import_bundle(&bundle, &dest, server.author_id()).unwrap_err();
+    assert!(
+        matches!(error, ImportError::UnsafeBundle { .. }),
+        "got {error}"
+    );
+    no_partial_guild(&dest, id);
+}

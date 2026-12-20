@@ -76,6 +76,10 @@ fn import_bundle_impl(
 ) -> Result<ImportReport, ImportError> {
     let manifest = read_manifest(bundle)?;
     let signed = manifest.signed_head()?;
+    let parity_root = bundle.join("parity");
+    if std::fs::symlink_metadata(&parity_root).is_ok() {
+        reject_links(&parity_root, "bundle parity")?;
+    }
     let guild = parse_guild(&manifest.guild)?;
     let founder = parse_author(&manifest.founder)?;
 
@@ -228,12 +232,21 @@ fn import_bundle_impl(
     let log_digest = blake3::hash(&log).to_hex().to_string();
     let parity_checked = verify_parity(bundle, guild, &log, &log_digest)?;
 
-    drop(dest);
-    std::fs::rename(&temp, &final_dir).map_err(|source| ImportError::Io {
-        path: final_dir.clone(),
+    // Serialize imports of one guild and record the accepted head before the
+    // guild becomes visible. A crash between the two would otherwise leave a
+    // hosted guild with no rollback record, and deleting that directory would
+    // drop the guard entirely.
+    let heads_dir = data_dir.join("heads");
+    crate::host::create_private_dir(&heads_dir).map_err(|source| ImportError::Io {
+        path: heads_dir.clone(),
         source,
     })?;
-    guard.disarm();
+    let _lock = ImportLock::acquire(heads_dir.join(format!("{}.lock", guild.to_hex())))?;
+    if let Some(previous) = read_head(&head_path)?
+        && (signed.event_count < previous.event_count || signed.lamport < previous.head_lamport)
+    {
+        return Err(ImportError::Rollback);
+    }
     write_head(
         &head_path,
         &HeadRecord {
@@ -242,6 +255,13 @@ fn import_bundle_impl(
             head_event: signed.event.to_hex(),
         },
     )?;
+
+    drop(dest);
+    std::fs::rename(&temp, &final_dir).map_err(|source| ImportError::Io {
+        path: final_dir.clone(),
+        source,
+    })?;
+    guard.disarm();
 
     Ok(ImportReport {
         guild,
@@ -659,5 +679,52 @@ impl Drop for TempDirGuard {
         if self.armed {
             let _ = std::fs::remove_dir_all(&self.path);
         }
+    }
+}
+
+/// One import at a time per guild.
+///
+/// The lock is a `create_new` file beside the rollback record. A process
+/// killed mid-import leaves it behind, so a lock older than an hour is broken
+/// once; a live import is bounded by the replay deadline.
+struct ImportLock {
+    path: PathBuf,
+}
+
+impl ImportLock {
+    fn acquire(path: PathBuf) -> Result<Self, ImportError> {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(_) => Ok(Self { path }),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                let stale = std::fs::metadata(&path)
+                    .and_then(|meta| meta.modified())
+                    .ok()
+                    .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+                    .is_some_and(|age| age > Duration::from_secs(60 * 60));
+                if stale {
+                    let _ = std::fs::remove_file(&path);
+                    if std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&path)
+                        .is_ok()
+                    {
+                        return Ok(Self { path });
+                    }
+                }
+                Err(ImportError::Busy(path))
+            }
+            Err(source) => Err(ImportError::Io { path, source }),
+        }
+    }
+}
+
+impl Drop for ImportLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
     }
 }

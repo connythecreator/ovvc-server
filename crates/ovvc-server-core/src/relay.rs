@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use futures::StreamExt;
@@ -133,6 +133,8 @@ struct IpLimiter {
     max_per_ip: usize,
     active: HashMap<IpAddr, usize>,
     connections: HashMap<ConnectionId, IpAddr>,
+    /// Last refusal logged per IP, so a connection loop cannot fill the log.
+    last_refusal_log: HashMap<IpAddr, Instant>,
 }
 
 impl IpLimiter {
@@ -141,21 +143,34 @@ impl IpLimiter {
             max_per_ip: max_per_ip.max(1),
             active: HashMap::new(),
             connections: HashMap::new(),
+            last_refusal_log: HashMap::new(),
         }
     }
 
-    /// Account for a new incoming connection; false means it must be closed.
-    fn admit(&mut self, id: ConnectionId, remote: &Multiaddr) -> bool {
-        let Some(ip) = ip_of(remote) else {
-            return true;
-        };
+    /// Account for a new incoming connection. `Some(ip)` means it must be
+    /// closed; the caller logs that through [`Self::should_log_refusal`].
+    fn admit(&mut self, id: ConnectionId, remote: &Multiaddr) -> Option<IpAddr> {
+        let ip = ip_of(remote)?;
         let count = self.active.entry(ip).or_default();
         if *count >= self.max_per_ip {
-            return false;
+            return Some(ip);
         }
         *count += 1;
         self.connections.insert(id, ip);
-        true
+        None
+    }
+
+    /// True at most once a minute per refused IP.
+    fn should_log_refusal(&mut self, ip: IpAddr) -> bool {
+        const INTERVAL: Duration = Duration::from_secs(60);
+        let now = Instant::now();
+        match self.last_refusal_log.get(&ip) {
+            Some(last) if now.duration_since(*last) < INTERVAL => false,
+            _ => {
+                self.last_refusal_log.insert(ip, now);
+                true
+            }
+        }
     }
 
     fn release(&mut self, id: ConnectionId) {
@@ -191,11 +206,13 @@ fn handle_event(
             send_back_addr,
             ..
         } => {
-            if !limiter.admit(connection_id, &send_back_addr) {
-                eprintln!(
-                    "refused incoming connection from {send_back_addr}: \
-                     per-IP connection limit reached"
-                );
+            if let Some(ip) = limiter.admit(connection_id, &send_back_addr) {
+                if limiter.should_log_refusal(ip) {
+                    eprintln!(
+                        "refused incoming connection from {send_back_addr}: \
+                         per-IP connection limit reached"
+                    );
+                }
                 let _ = swarm.close_connection(connection_id);
             }
         }
@@ -273,23 +290,55 @@ mod relay_limit_tests {
         let second: Multiaddr = "/ip4/10.0.0.7/tcp/2".parse().unwrap();
         let other: Multiaddr = "/ip4/10.0.0.8/tcp/3".parse().unwrap();
 
-        assert!(limiter.admit(ConnectionId::new_unchecked(1), &first));
-        assert!(limiter.admit(ConnectionId::new_unchecked(2), &second));
-        assert!(!limiter.admit(ConnectionId::new_unchecked(3), &first));
-        assert!(limiter.admit(ConnectionId::new_unchecked(4), &other));
+        assert!(
+            limiter
+                .admit(ConnectionId::new_unchecked(1), &first)
+                .is_none()
+        );
+        assert!(
+            limiter
+                .admit(ConnectionId::new_unchecked(2), &second)
+                .is_none()
+        );
+        assert!(
+            limiter
+                .admit(ConnectionId::new_unchecked(3), &first)
+                .is_some()
+        );
+        assert!(
+            limiter
+                .admit(ConnectionId::new_unchecked(4), &other)
+                .is_none()
+        );
 
         limiter.release(ConnectionId::new_unchecked(1));
-        assert!(limiter.admit(ConnectionId::new_unchecked(5), &first));
+        assert!(
+            limiter
+                .admit(ConnectionId::new_unchecked(5), &first)
+                .is_none()
+        );
         // Releasing an unknown id does not free a live slot.
         limiter.release(ConnectionId::new_unchecked(99));
-        assert!(!limiter.admit(ConnectionId::new_unchecked(6), &first));
+        assert!(
+            limiter
+                .admit(ConnectionId::new_unchecked(6), &first)
+                .is_some()
+        );
     }
 
     #[test]
     fn an_address_without_an_ip_is_not_capped() {
         let mut limiter = IpLimiter::new(1);
         let dns: Multiaddr = "/dns4/example.com/tcp/1".parse().unwrap();
-        assert!(limiter.admit(ConnectionId::new_unchecked(1), &dns));
-        assert!(limiter.admit(ConnectionId::new_unchecked(2), &dns));
+        assert!(
+            limiter
+                .admit(ConnectionId::new_unchecked(1), &dns)
+                .is_none()
+        );
+        assert!(
+            limiter
+                .admit(ConnectionId::new_unchecked(2), &dns)
+                .is_none()
+        );
     }
 }

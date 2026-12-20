@@ -100,13 +100,49 @@ pub enum HostError {
 /// seed, so a directory this process creates is made 0700 on Unix. An existing
 /// directory is left alone: the operator may have chosen its mode, and
 /// chmodding a shared parent such as `/tmp` would be worse than the exposure.
+///
+/// A symlink or reparse point is refused rather than followed. `exists()` and
+/// `create_dir_all()` both follow links, so a link planted in a shared parent
+/// could otherwise redirect the store and make `set_permissions` chmod the
+/// target.
 pub fn create_private_dir(dir: &Path) -> std::io::Result<()> {
-    let created = !dir.exists();
-    std::fs::create_dir_all(dir)?;
-    #[cfg(unix)]
-    if created {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    if let Ok(meta) = std::fs::symlink_metadata(dir) {
+        return existing_private_dir(dir, &meta);
+    }
+    if let Some(parent) = dir.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    match std::fs::create_dir(dir) {
+        Ok(()) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let meta = std::fs::symlink_metadata(dir)?;
+            existing_private_dir(dir, &meta)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn existing_private_dir(dir: &Path, meta: &std::fs::Metadata) -> std::io::Result<()> {
+    if meta.file_type().is_symlink() || is_reparse_point(dir) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} is a symlink or reparse point", dir.display()),
+        ));
+    }
+    if !meta.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} is not a directory", dir.display()),
+        ));
     }
     Ok(())
 }
@@ -296,7 +332,17 @@ impl Host {
                 Some(guild) => parse_listen(&guild.listen)?,
                 None => Vec::new(),
             };
-            self.start_guild(id, listen).await?;
+            if let Err(error) = self.start_guild(id, listen).await {
+                let dir = self
+                    .guilds
+                    .get(&id)
+                    .map(|entry| entry.root.clone())
+                    .unwrap_or_default();
+                self.warnings.push(HostWarning {
+                    dir,
+                    reason: format!("guild {id} did not start: {error}"),
+                });
+            }
         }
         Ok(())
     }
@@ -435,5 +481,21 @@ mod dir_mode_tests {
         create_private_dir(&guilds).unwrap();
         let mode = std::fs::metadata(&guilds).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o755);
+    }
+}
+
+#[cfg(test)]
+mod data_dir_link_tests {
+    use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    fn a_symlinked_directory_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(create_private_dir(&link).is_err());
     }
 }

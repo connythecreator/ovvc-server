@@ -174,3 +174,54 @@ async fn a_bound_port_is_reported_as_no_listener() {
         "a taken port must be reported as a failure, got: {error}"
     );
 }
+
+#[tokio::test]
+async fn one_guild_failing_to_bind_does_not_stop_the_others() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = identity(1);
+    let server = identity(2);
+    let held_guild = GuildId([7; 32]);
+    let free_guild = GuildId([8; 32]);
+    create_guild(dir.path(), held_guild, &owner, Some(&server));
+    create_guild(dir.path(), free_guild, &owner, Some(&server));
+
+    // Hold the port the first guild is configured to use.
+    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = held.local_addr().unwrap().port();
+
+    let mut host = Host::open(dir.path().to_path_buf(), server).unwrap();
+    let modes = [
+        GuildConfig {
+            id: held_guild.to_hex(),
+            mode: GuildMode::Hosted,
+            listen: vec![format!("/ip4/127.0.0.1/tcp/{port}")],
+        },
+        GuildConfig {
+            id: free_guild.to_hex(),
+            mode: GuildMode::Hosted,
+            listen: vec!["/ip4/0.0.0.0/tcp/0".to_string()],
+        },
+    ];
+    host.start_all(&modes).await.unwrap();
+
+    let statuses = host.guilds();
+    let held_status = statuses
+        .iter()
+        .find(|status| status.id == held_guild)
+        .unwrap();
+    let free_status = statuses
+        .iter()
+        .find(|status| status.id == free_guild)
+        .unwrap();
+    assert!(
+        held_status.listening.is_empty(),
+        "the held port must not be reported as a listener"
+    );
+    assert!(
+        !free_status.listening.is_empty(),
+        "the other guild must still start"
+    );
+    assert_eq!(host.warnings().len(), 1);
+    assert!(host.warnings()[0].reason.contains("did not start"));
+    host.shutdown().await;
+}
