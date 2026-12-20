@@ -4,9 +4,48 @@ mod support;
 
 use std::process::Command;
 
-use ovvc_core::GuildId;
+use ovvc_core::{GuildId, Storage, SyncCursor};
 
 const BIN: &str = env!("CARGO_BIN_EXE_ovvc-server");
+
+#[test]
+fn guild_head_prints_the_signed_head() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = support::identity(1);
+    let server = support::identity(2);
+    let id = GuildId([7; 32]);
+    let source = support::create_guild(&dir.path().join("peer"), id, &owner, Some(&server));
+    let bundle = dir.path().join("bundle");
+    support::sealed_bundle(&bundle, &source, id, &owner);
+
+    let store = ovvc_store::Store::open(&source).unwrap();
+    let events = store
+        .events_after(id, SyncCursor::start(), 500, 8 * 1024 * 1024)
+        .unwrap()
+        .events;
+    let head = events.last().unwrap().id().unwrap();
+
+    let out = Command::new(BIN)
+        .args(["guild", "head", "--bundle"])
+        .arg(&bundle)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "guild head failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains(&id.to_hex()), "missing guild id in {text}");
+    assert!(
+        text.contains(&format!("head: {head}")),
+        "missing head {head} in {text}"
+    );
+    assert!(
+        text.contains(&format!("events: {}", events.len())),
+        "missing event count in {text}"
+    );
+}
 
 #[test]
 fn help_lists_the_subcommands() {

@@ -14,6 +14,35 @@ pub fn guild_root(data_dir: &Path, id: GuildId) -> PathBuf {
     data_dir.join("guilds").join(id.to_hex())
 }
 
+/// Create a signed bundle from a guild store root.
+///
+/// The manifest starts at format 1 and `seal_bundle` upgrades it, exactly as
+/// the owner's `guild seal` does.
+pub fn sealed_bundle(bundle: &Path, source: &Path, id: GuildId, founder: &Identity) {
+    fn copy_dir(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let target = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_dir(&entry.path(), &target);
+            } else {
+                std::fs::copy(entry.path(), target).unwrap();
+            }
+        }
+    }
+
+    std::fs::create_dir_all(bundle).unwrap();
+    copy_dir(source, &bundle.join("store"));
+    let manifest = format!(
+        "format = 1\nguild = \"{}\"\nfounder = \"{}\"\n",
+        id.to_hex(),
+        founder.author_id()
+    );
+    std::fs::write(bundle.join("manifest.toml"), manifest).unwrap();
+    ovvc_server_core::seal_bundle(bundle, founder).unwrap();
+}
+
 /// Create a guild store root. `server` is added to the roster before the
 /// founder adopts it, which is what an owner does before exporting a bundle.
 pub fn create_guild(

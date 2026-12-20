@@ -39,9 +39,10 @@ truncated or rolled-back head. The accepted head is recorded under
 `--expect-head` is required: a fresh data directory has no recorded head, so it
 cannot otherwise tell an old but validly signed bundle from the current one.
 Take the head from the owner or another member out of band. The import refuses
-a bundle whose signed head differs.
+a bundle whose signed head differs. `guild head` prints that value:
 
 ```sh
+ovvc-server guild head --bundle <dir>
 ovvc-server guild import --guild <id> --bundle <dir> --expect-head <event-id>
 ```
 

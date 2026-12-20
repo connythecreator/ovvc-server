@@ -5,8 +5,8 @@ use clap::{Args, Parser, Subcommand};
 use directories::ProjectDirs;
 use ovvc_core::{EventId, GuildId, Identity};
 use ovvc_server_core::{
-    Host, ImportReport, ServerConfig, create_private_dir, import_bundle_with, run_relay,
-    seal_bundle,
+    Host, ImportReport, ServerConfig, create_private_dir, import_bundle_with, read_manifest,
+    run_relay, seal_bundle,
 };
 use tokio::sync::watch;
 
@@ -98,6 +98,11 @@ enum GuildCommand {
         /// cannot tell an old signed bundle from the current one.
         #[arg(long)]
         expect_head: Option<String>,
+    },
+    /// Print a bundle's founder-signed head, for `--expect-head`.
+    Head {
+        #[arg(long)]
+        bundle: PathBuf,
     },
     /// List the guild directories the host would start.
     List,
@@ -233,6 +238,15 @@ fn identity_show(global: &Global) -> Result<()> {
 
 fn guild_command(global: &Global, command: GuildCommand) -> Result<()> {
     match command {
+        GuildCommand::Head { bundle } => {
+            let manifest = read_manifest(&bundle)?;
+            let signed = manifest.signed_head()?;
+            println!("guild: {}", manifest.guild);
+            println!("head: {}", signed.event);
+            println!("events: {}", signed.event_count);
+            println!("lamport: {}", signed.lamport);
+            Ok(())
+        }
         GuildCommand::List => {
             let identity = load_identity(global)?;
             let host = Host::open(resolve_data_dir(global)?, identity)?;
