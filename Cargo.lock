@@ -2980,7 +2980,7 @@ checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 
 [[package]]
 name = "ovvc-control"
-version = "0.5.0-alpha.1"
+version = "0.5.0"
 dependencies = [
  "blake3",
  "ovvc-core",
@@ -2993,7 +2993,7 @@ dependencies = [
 
 [[package]]
 name = "ovvc-core"
-version = "0.5.0-alpha.1"
+version = "0.5.0"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -3009,7 +3009,7 @@ dependencies = [
 
 [[package]]
 name = "ovvc-erasure"
-version = "0.5.0-alpha.1"
+version = "0.5.0"
 dependencies = [
  "blake3",
  "reed-solomon-erasure",
@@ -3018,7 +3018,7 @@ dependencies = [
 
 [[package]]
 name = "ovvc-media"
-version = "0.5.0-alpha.1"
+version = "0.5.0"
 dependencies = [
  "ovvc-core",
  "serde",
@@ -3028,7 +3028,7 @@ dependencies = [
 
 [[package]]
 name = "ovvc-nat"
-version = "0.5.0-alpha.1"
+version = "0.5.0"
 dependencies = [
  "portmapper",
  "rand 0.8.8",
@@ -3039,7 +3039,7 @@ dependencies = [
 
 [[package]]
 name = "ovvc-net"
-version = "0.5.0-alpha.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "flate2",
@@ -3057,7 +3057,7 @@ dependencies = [
 
 [[package]]
 name = "ovvc-server"
-version = "0.5.0-alpha.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -3077,7 +3077,7 @@ dependencies = [
 
 [[package]]
 name = "ovvc-server-core"
-version = "0.5.0-alpha.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -3097,7 +3097,7 @@ dependencies = [
 
 [[package]]
 name = "ovvc-store"
-version = "0.5.0-alpha.1"
+version = "0.5.0"
 dependencies = [
  "ovvc-core",
  "postcard",
